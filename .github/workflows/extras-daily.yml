@@ -28,5 +28,7 @@ jobs:
       - env:
           GWCFC_BASE: ${{ secrets.GWCFC_BASE }}
           GWCFC_UPLOAD_KEY: ${{ secrets.GWCFC_UPLOAD_KEY }}
+          # Brazil radars: an own REDEMET key when set (the shared public one runs out each day); empty falls back to it.
+          REDEMET_API_KEY: ${{ secrets.REDEMET_API_KEY }}
           HF_TOKEN: ${{ secrets.HF_TOKEN }}
         run: python3 extras.py --group daily
