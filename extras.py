@@ -257,7 +257,9 @@ def mrrl_static(code_dir, log=print):
     import radar_extra as X
     root = os.path.join(os.path.expanduser("~/wxdata"), "mrrl")
     os.makedirs(root, exist_ok=True)
-    groups = [getattr(X, g, {}) for g in ("UK", "TW", "IL", "IN", "PT", "CUBA", "BDA", "DR", "JM")]
+    # IN holds India and the other picture feeds read the same way (Brazil's REDEMET, Belize, Barbados, Cayman); RS is
+    # Serbia's composite, which was left out of this list and so never had files.
+    groups = [getattr(X, g, {}) for g in ("UK", "TW", "IL", "IN", "PT", "CUBA", "BDA", "DR", "JM", "RS")]
     made = sites = 0
     for g in groups:
         for site in sorted(g):
@@ -270,6 +272,13 @@ def mrrl_static(code_dir, log=print):
                 continue
             d = os.path.join(root, site)
             os.makedirs(d, exist_ok=True)
+            # An empty answer is a feed that is down or has refused us for now (REDEMET runs out of its day's requests
+            # on the shared key): the radar's last good list and volumes are kept, not wiped, so the page still has its
+            # newest frames instead of an empty radar until the feed answers again.
+            if not lst and os.path.exists(os.path.join(d, "list.json")):
+                log(f"mrrl: {site}: no frames this time, the last ones kept")
+                sites += 1
+                continue
             keep = set()
             for v in lst:
                 name = str(v.get("name") or "")
