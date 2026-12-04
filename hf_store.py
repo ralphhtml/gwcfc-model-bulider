@@ -19,6 +19,26 @@ import os
 import time
 
 REPO = os.environ.get("GWCFC_HF_REPO") or "gwcfc/gwcfc-models"
+# Where the runs themselves go (Dec 4, 2026). Hugging Face allows a million files in one dataset, and the models' newest
+# runs alone came to that (209 model regions, about 5,000 pictures a run), after which every upload failed. The runs
+# are now spread over these datasets by model, each with its own million; REPO keeps the list (and the runs not yet
+# moved). A list entry names the dataset its run is in ("repo"), which is how the page finds it.
+DATA_REPOS = [x.strip() for x in (os.environ.get("GWCFC_HF_DATA_REPOS")
+              or "gwcfc/gwcfc-models-1,gwcfc/gwcfc-models-2,gwcfc/gwcfc-models-3,gwcfc/gwcfc-models-4").split(",") if x.strip()]
+
+
+def repo_for(model):
+    """The dataset a model's runs go in: the same one every time."""
+    if not DATA_REPOS:
+        return REPO
+    h = 0
+    for c in model:
+        h = (h * 31 + ord(c)) & 0xFFFFFFFF
+    return DATA_REPOS[h % len(DATA_REPOS)]
+
+
+def read_base(repo):
+    return f"https://huggingface.co/datasets/{repo}/resolve/main"
 KEEP_RUNS = int(os.environ.get("GWCFC_HF_KEEP") or "1")
 READ = f"https://huggingface.co/datasets/{REPO}/resolve/main"
 
@@ -38,10 +58,16 @@ def enabled():
     return bool((os.environ.get("HF_TOKEN") or "").strip())
 
 
-def _api():
+_made = set()
+
+
+def _api(repo=None):
     from huggingface_hub import HfApi
     api = HfApi(token=os.environ["HF_TOKEN"].strip())
-    api.create_repo(REPO, repo_type="dataset", exist_ok=True, private=False)
+    for r in {REPO, repo or REPO}:
+        if r not in _made:
+            api.create_repo(r, repo_type="dataset", exist_ok=True, private=False)
+            _made.add(r)
     return api
 
 
@@ -69,7 +95,7 @@ def has(model, region, run):
     return e.get("run") == run or run in (e.get("runs") or [])
 
 
-def _entry(idx, model, region, run, man):
+def _entry(idx, model, region, run, man, repo=None):
     models = idx.setdefault("models", {})
     head = models.get(model)
     if not isinstance(head, dict):
@@ -87,6 +113,10 @@ def _entry(idx, model, region, run, man):
         ent["shard"] = SHARDS
         ent["cycle"] = man.get("cycle", ent.get("cycle", ""))
         ent["path"] = f"{model}/{region}/{run}/manifest.json"
+        if repo and repo != REPO:
+            ent["repo"] = repo
+        else:
+            ent.pop("repo", None)
         ent["fields"] = sorted((man.get("fields") or {}).keys())
         if man.get("bounds"):
             ent["bounds"] = man["bounds"]
@@ -103,22 +133,42 @@ def _entry(idx, model, region, run, man):
     return gone
 
 
-def run_folders(api, model, region, rev=None):
+def run_folders(api, model, region, rev=None, repo=None):
     """The run folders (YYYYMMDD_HH) stored for a model and region, read from the dataset itself."""
     import re
     try:
-        return [x.path.rsplit("/", 1)[-1] for x in api.list_repo_tree(REPO, repo_type="dataset", path_in_repo=f"models/{model}/{region}",
+        return [x.path.rsplit("/", 1)[-1] for x in api.list_repo_tree(repo or REPO, repo_type="dataset", path_in_repo=f"models/{model}/{region}",
                                                                       revision=rev)
                 if re.fullmatch(r"\d{8}_\d{2}", x.path.rsplit("/", 1)[-1])]
     except Exception:                                   # noqa: BLE001
         return []
 
 
+def _commit(api, repo, ops, msg, tries=12):
+    from huggingface_hub.utils import HfHubHTTPError
+    for attempt in range(tries):
+        try:
+            head = api.repo_info(repo, repo_type="dataset").sha
+            api.create_commit(repo, operations=ops, repo_type="dataset", parent_commit=head, commit_message=msg)
+            return True
+        except HfHubHTTPError as e:
+            code = getattr(getattr(e, "response", None), "status_code", 0)
+            if code in (409, 412, 429, 500, 502, 503):
+                time.sleep(min(60, 3 * 2 ** attempt))
+                continue
+            raise
+        except ValueError:
+            time.sleep(3)
+            continue
+    return False
+
+
 def send_run(run_dir, model, region, run, log=print):
-    """Uploads one run and lists it. Returns the number of files sent."""
+    """Uploads one run to its model's dataset (repo_for), then lists it. Returns the number of files sent."""
     from huggingface_hub import CommitOperationAdd, CommitOperationDelete
     from huggingface_hub.utils import HfHubHTTPError
-    api = _api()
+    repo = repo_for(model)
+    api = _api(repo)
     with open(os.path.join(run_dir, "manifest.json")) as fh:
         man = json.load(fh)
     names = sorted(n for n in os.listdir(run_dir)
@@ -126,24 +176,27 @@ def send_run(run_dir, model, region, run, log=print):
     prefix = f"models/{model}/{region}/{run}"
     adds = [CommitOperationAdd(path_in_repo=f"{prefix}/{n}" if n == "manifest.json" else f"{prefix}/{shard(n)}/{n}",
                                path_or_fileobj=os.path.join(run_dir, n)) for n in names]
-    # The pictures are sent once, before the commit: a commit tried again after a clash only re-sends the list.
-    api.preupload_lfs_files(REPO, additions=adds, repo_type="dataset")
+    # 1. The run, with every older run of this model and region in that dataset removed in the same commit.
+    api.preupload_lfs_files(repo, additions=adds, repo_type="dataset")
+    older = sorted(r for r in run_folders(api, model, region, repo=repo) if r != run)
+    keep_old = set(sorted(older, reverse=True)[:max(0, KEEP_RUNS - 1)])
+    ops = list(adds) + [CommitOperationDelete(path_in_repo=f"models/{model}/{region}/{g}/", is_folder=True) for g in older if g not in keep_old]
+    if not _commit(api, repo, ops, f"{model}/{region} {run}"):
+        raise RuntimeError(f"Hugging Face commit of {model}/{region} {run} did not go through")
+    # 2. The list (in REPO), naming the dataset; this model and region's runs still in REPO go in the same commit.
     for attempt in range(12):
         head = api.repo_info(REPO, repo_type="dataset").sha
         idx = read_list(head)
-        gone = _entry(idx, model, region, run, man)
-        # Every other run folder of this model and region goes too, whatever the list remembers.
-        gone = sorted(set(gone) | set(r for r in run_folders(api, model, region, head) if r not in (idx["models"][model]["regions"][region].get("runs") or [])))
-        ops = list(adds)
-        ops.append(CommitOperationAdd(path_in_repo="models/list.json",
-                                      path_or_fileobj=json.dumps(idx, separators=(",", ":")).encode()))
-        for g in gone:
-            ops.append(CommitOperationDelete(path_in_repo=f"models/{model}/{region}/{g}/", is_folder=True))
+        _entry(idx, model, region, run, man, repo=repo)
+        ops = [CommitOperationAdd(path_in_repo="models/list.json", path_or_fileobj=json.dumps(idx, separators=(",", ":")).encode())]
+        if repo != REPO:
+            ops += [CommitOperationDelete(path_in_repo=f"models/{model}/{region}/{g}/", is_folder=True)
+                    for g in run_folders(api, model, region, head, repo=REPO)]
         try:
             api.create_commit(REPO, operations=ops, repo_type="dataset", parent_commit=head,
-                              commit_message=f"{model}/{region} {run}")
-            log(f"on Hugging Face: {len(names)} files of {model}/{region} {run}"
-                + (f", {len(gone)} older run(s) removed" if gone else ""))
+                              commit_message=f"list: {model}/{region} {run} in {repo}")
+            log(f"on Hugging Face ({repo}): {len(names)} files of {model}/{region} {run}"
+                + (f", {len(older) - len(keep_old)} older run(s) removed" if len(older) > len(keep_old) else ""))
             return len(names)
         except HfHubHTTPError as e:
             code = getattr(getattr(e, "response", None), "status_code", 0)
@@ -154,4 +207,4 @@ def send_run(run_dir, model, region, run, log=print):
         except ValueError:                              # an old run folder already gone: list read again
             time.sleep(3)
             continue
-    raise RuntimeError(f"Hugging Face commit of {model}/{region} {run} did not go through")
+    raise RuntimeError(f"Hugging Face list update for {model}/{region} {run} did not go through")
