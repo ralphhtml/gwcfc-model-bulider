@@ -148,14 +148,13 @@ def check_site():
 
 # -- 4. The site's own data: are the files its jobs write fresh? -----------------------------------------------------
 def check_site_data():
-    files = [("/raws.json", "RAWS stations", 3 * 60), ("/indices.json", "climate indices", 20 * 60),
-             ("/windy-webcams.json", "webcams", 6 * 60)]
+    files = [("/raws.json", "RAWS stations", 3 * 60), ("/indices.json", "climate indices", 20 * 60)]
     lines, worst = [], "ok"
     for path, what, max_min in files:
         lm, code = last_modified(SITE + path)
         if code != 200:
             lines.append(f"{what}: answered {code or 'nothing'}")
-            worst = max(worst, "warn" if path == "/windy-webcams.json" else "bad", key=["ok", "warn", "bad"].index)
+            worst = "bad"
             continue
         a = age_min(lm) if lm else None
         if a is not None and a > max_min:
