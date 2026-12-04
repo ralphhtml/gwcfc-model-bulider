@@ -38,6 +38,7 @@ jobs:
           GWCFC_UPLOAD_KEY: ${{ secrets.GWCFC_UPLOAD_KEY }}
           HF_TOKEN: ${{ secrets.HF_TOKEN }}
           GITHUB_TOKEN: ${{ github.token }}
+          SITE_DISPATCH_TOKEN: ${{ secrets.SITE_DISPATCH_TOKEN }}
         run: python3 clock.py --loop 320
       - name: Start the next clock
         if: success() && steps.tick.outputs.handover != 'no'

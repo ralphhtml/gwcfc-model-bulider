@@ -1,0 +1,35 @@
+name: Health check
+
+# Every hour (started by the clock, clock.yml; GitHub's own timer below is only a fallback): checks the models, the
+# builds, the site's pages and data files and the data sources, writes health.json to the dataset gwcfc/gwcfc-health
+# (the site's System Status card reads it), and opens, updates or closes a "Health check" issue here (health.py).
+on:
+  workflow_dispatch:
+  schedule:
+    - cron: '41 */3 * * *'
+
+permissions:
+  contents: read
+  issues: write
+  actions: read
+
+concurrency:
+  group: health
+  cancel-in-progress: true
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+      - run: pip install -q -r requirements.txt
+      - env:
+          HF_TOKEN: ${{ secrets.HF_TOKEN }}
+          GITHUB_TOKEN: ${{ github.token }}
+          SITE_CLOCK: ${{ secrets.SITE_DISPATCH_TOKEN != '' && '1' || '0' }}
+        run: python3 health.py
