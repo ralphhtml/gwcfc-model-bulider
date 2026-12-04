@@ -205,5 +205,5 @@
   "max_at_once": 8,
   "jobs": [{"workflow": "fields.yml", "every_min": 30}, {"workflow": "cyclones.yml", "every_min": 60}, {"workflow": "weeklies.yml", "every_min": 180}, {"workflow": "extras-slow.yml", "every_min": 30}, {"workflow": "side.yml", "every_min": 360}, {"workflow": "wn2.yml", "every_min": 360}, {"workflow": "health.yml", "every_min": 60}],
   "site_repo": "ralphhtml/GWCFCRadar",
-  "site_jobs": [{"workflow": "raws.yml", "every_min": 60}, {"workflow": "site-models.yml", "every_min": 60}, {"workflow": "windy-cache.yml", "every_min": 120}, {"workflow": "climate-indices.yml", "every_min": 720}, {"workflow": "discord-bot.yml", "every_min": 360}, {"workflow": "wxtools-palettes.yml", "every_min": 10080}]
+  "site_jobs": [{"workflow": "raws.yml", "every_min": 60}, {"workflow": "site-models.yml", "every_min": 60}, {"workflow": "climate-indices.yml", "every_min": 720}, {"workflow": "discord-bot.yml", "every_min": 360}, {"workflow": "wxtools-palettes.yml", "every_min": 10080}]
 }
