@@ -217,6 +217,17 @@ def main(argv=None):
                     if start(repo, token, job["workflow"]):
                         last[job["workflow"]] = t0
                         log(f"started {job['workflow']}")
+            # The site's own jobs (Dec 4, 2026): GitHub's timer skips most of them in the site's repository (RAWS ran 5
+            # times in 3 days, hourly), so this clock starts them on time. Needs the secret SITE_DISPATCH_TOKEN, a
+            # token allowed to start workflows there and nothing else.
+            site_tok = (os.environ.get("SITE_DISPATCH_TOKEN") or "").strip()
+            site_repo = sched.get("site_repo") or "ralphhtml/GWCFCRadar"
+            for job in (sched.get("site_jobs") or []) if site_tok else []:
+                k = "site:" + job["workflow"]
+                if t0 - last.get(k, 0) >= job["every_min"] * 60 - 30:
+                    if start(site_repo, site_tok, job["workflow"]):
+                        last[k] = t0
+                        log(f"started {site_repo} {job['workflow']}")
             want = due(sched, base, G, now, cache)
             busy = building(repo, token)
             room = cap - len(busy)
