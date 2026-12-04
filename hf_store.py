@@ -180,9 +180,14 @@ def send_run(run_dir, model, region, run, log=print):
     api.preupload_lfs_files(repo, additions=adds, repo_type="dataset")
     older = sorted(r for r in run_folders(api, model, region, repo=repo) if r != run)
     keep_old = set(sorted(older, reverse=True)[:max(0, KEEP_RUNS - 1)])
-    ops = list(adds) + [CommitOperationDelete(path_in_repo=f"models/{model}/{region}/{g}/", is_folder=True) for g in older if g not in keep_old]
-    if not _commit(api, repo, ops, f"{model}/{region} {run}"):
-        raise RuntimeError(f"Hugging Face commit of {model}/{region} {run} did not go through")
+    # Hugging Face takes at most 25,000 files in one commit (GEFS extended runs have more, Dec 4, 2026): a big run goes
+    # in parts, and the old runs are removed with the last part, so the list never names a run that is not all there.
+    dels = [CommitOperationDelete(path_in_repo=f"models/{model}/{region}/{g}/", is_folder=True) for g in older if g not in keep_old]
+    parts = [adds[i:i + 20000] for i in range(0, len(adds), 20000)] or [[]]
+    for k, part in enumerate(parts):
+        ops = list(part) + (dels if k == len(parts) - 1 else [])
+        if not _commit(api, repo, ops, f"{model}/{region} {run}" + (f" (part {k + 1} of {len(parts)})" if len(parts) > 1 else "")):
+            raise RuntimeError(f"Hugging Face commit of {model}/{region} {run} did not go through")
     # 2. The list (in REPO), naming the dataset; this model and region's runs still in REPO go in the same commit.
     for attempt in range(12):
         head = api.repo_info(REPO, repo_type="dataset").sha
