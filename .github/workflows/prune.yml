@@ -3,6 +3,10 @@ name: Clear old runs from the store
 # Removes model runs nothing lists any more from the Hugging Face store and rebuilds its list (prune.py). Daily, and
 # by hand. Hugging Face allows a million files in one dataset; past that every upload fails (Dec 4, 2026).
 on:
+  # A push that changes trigger/prune runs it ("dry" in the file: only say what would be removed).
+  push:
+    branches: [main]
+    paths: ["trigger/prune"]
   schedule:
     - cron: '17 5 * * *'
   workflow_dispatch:
@@ -33,4 +37,5 @@ jobs:
           HF_TOKEN: ${{ secrets.HF_TOKEN }}
           DRY: ${{ inputs.dry_run }}
         run: |
+          if [ "${{ github.event_name }}" = "push" ] && grep -qi dry trigger/prune 2>/dev/null; then DRY=true; fi
           if [ "$DRY" = "true" ]; then python3 prune.py --dry-run; else python3 prune.py; fi
