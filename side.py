@@ -143,7 +143,7 @@ def _seed_from_hf(models_regions):
         if not e or not e.get("run"):
             continue
         run = e["run"]
-        want.append((m, r, run))
+        want.append((m, r, run, e.get("repo") or hf_store.REPO))
     if not want:
         return 0
     # Only each run's own folder is listed (the whole dataset holds hundreds of thousands of files), and the
@@ -152,12 +152,12 @@ def _seed_from_hf(models_regions):
     from huggingface_hub import HfApi
     api, t, n = HfApi(), time.time(), 0
     jobs = []
-    for m, r, run in want:
+    for m, r, run, repo in want:
         base = f"models/{m}/{r}/{run}"
         dst = os.path.join(G.OUT_DIR, m, r, run)
         os.makedirs(dst, exist_ok=True)
         try:
-            files = [x.path for x in api.list_repo_tree(hf_store.REPO, repo_type="dataset", path_in_repo=base, recursive=True)
+            files = [x.path for x in api.list_repo_tree(repo, repo_type="dataset", path_in_repo=base, recursive=True)
                      if getattr(x, "size", None) is not None]
         except Exception as e:                 # noqa: BLE001
             log(f"gwcfm: {base} could not be listed ({e.__class__.__name__})")
@@ -167,10 +167,10 @@ def _seed_from_hf(models_regions):
         for f in files:
             b = os.path.basename(f)
             if f.endswith(".npz") or f.endswith("/manifest.json") or (f.endswith(".webp") and b[:-5] not in have_npz):
-                jobs.append((f, os.path.join(dst, b)))
+                jobs.append((f, os.path.join(dst, b), repo))
 
     def get(job):
-        url, path = f"{hf_store.READ}/{job[0]}", job[1]
+        url, path = f"{hf_store.read_base(job[2])}/{job[0]}", job[1]
         for _ in range(3):
             try:
                 r = requests.get(url, timeout=60)

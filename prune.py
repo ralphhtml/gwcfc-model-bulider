@@ -31,30 +31,38 @@ def main():
     import requests
     api = hf_store._api()
     keep_n = hf_store.KEEP_RUNS
-    head = api.repo_info(hf_store.REPO, repo_type="dataset").sha
-    models = [x.path.split("/")[-1] for x in api.list_repo_tree(hf_store.REPO, repo_type="dataset", path_in_repo="models", revision=head)
-              if not x.path.endswith(".json")]
-    newest, old = {}, []
-    for m in models:
-        regions = [x.path.split("/")[-1] for x in api.list_repo_tree(hf_store.REPO, repo_type="dataset", path_in_repo=f"models/{m}", revision=head)
-                   if not x.path.endswith(".json")]
-        for r in regions:
-            runs = sorted((x for x in hf_store.run_folders(api, m, r, head)), reverse=True)
-            if not runs:
-                continue
-            newest[(m, r)] = runs[:keep_n]
-            old += [f"models/{m}/{r}/{x}/" for x in runs[keep_n:]]
-    print(f"{len(models)} models, {len(newest)} model/regions, {len(old)} old run folders to remove", flush=True)
+    newest, old = {}, {}
+    models = set()
+    for repo in [hf_store.REPO] + [x for x in hf_store.DATA_REPOS if x != hf_store.REPO]:
+        try:
+            head = api.repo_info(repo, repo_type="dataset").sha
+            ms = [x.path.split("/")[-1] for x in api.list_repo_tree(repo, repo_type="dataset", path_in_repo="models", revision=head)
+                  if not x.path.endswith(".json")]
+        except Exception:                               # noqa: BLE001 (a dataset not made yet)
+            continue
+        for m in ms:
+            models.add(m)
+            regions = [x.path.split("/")[-1] for x in api.list_repo_tree(repo, repo_type="dataset", path_in_repo=f"models/{m}", revision=head)
+                       if not x.path.endswith(".json")]
+            for r in regions:
+                runs = sorted(hf_store.run_folders(api, m, r, head, repo=repo), reverse=True)
+                if not runs:
+                    continue
+                if (m, r) not in newest or runs[0] > newest[(m, r)][0]:
+                    newest[(m, r)] = (runs[0], repo)
+                old.setdefault(repo, []).extend(f"models/{m}/{r}/{x}/" for x in runs[keep_n:])
+    print(f"{len(models)} models, {len(newest)} model/regions, {sum(len(v) for v in old.values())} old run folders to remove", flush=True)
     if dry:
-        for o in old[:50]:
-            print("  would remove", o)
+        for repo, lst in old.items():
+            for o in lst[:50]:
+                print("  would remove", repo, o)
         return 0
 
-    def commit(ops, msg):
+    def commit(ops, msg, repo):
         for attempt in range(10):
             try:
-                h = api.repo_info(hf_store.REPO, repo_type="dataset").sha
-                api.create_commit(hf_store.REPO, operations=ops, repo_type="dataset", parent_commit=h, commit_message=msg)
+                h = api.repo_info(repo, repo_type="dataset").sha
+                api.create_commit(repo, operations=ops, repo_type="dataset", parent_commit=h, commit_message=msg)
                 return True
             except HfHubHTTPError as e:
                 code = getattr(getattr(e, "response", None), "status_code", 0)
@@ -66,10 +74,11 @@ def main():
                 return False
         return False
 
-    for i in range(0, len(old), 200):
-        part = old[i:i + 200]
-        ok = commit([CommitOperationDelete(path_in_repo=p, is_folder=True) for p in part], f"prune: {len(part)} old runs")
-        print(f"removed {i + len(part)} of {len(old)}" + ("" if ok else " (that batch failed, skipped)"), flush=True)
+    for repo, lst in old.items():
+        for i in range(0, len(lst), 200):
+            part = lst[i:i + 200]
+            ok = commit([CommitOperationDelete(path_in_repo=p, is_folder=True) for p in part], f"prune: {len(part)} old runs", repo)
+            print(f"{repo}: removed {i + len(part)} of {len(lst)}" + ("" if ok else " (that batch failed, skipped)"), flush=True)
 
     # The list, from what is stored.
     for attempt in range(10):
@@ -77,16 +86,15 @@ def main():
         idx = hf_store.read_list(head)
         idx.setdefault("models", {})
         added = 0
-        for (m, r), runs in sorted(newest.items()):
-            run = runs[0]
+        for (m, r), (run, repo) in sorted(newest.items()):
             cur = ((idx["models"].get(m) or {}).get("regions") or {}).get(r) or {}
             if cur.get("run") and cur.get("run") >= run:
                 continue
             try:
-                man = requests.get(f"https://huggingface.co/datasets/{hf_store.REPO}/resolve/{head}/models/{m}/{r}/{run}/manifest.json", timeout=60).json()
+                man = requests.get(f"{hf_store.read_base(repo)}/models/{m}/{r}/{run}/manifest.json", timeout=60).json()
             except Exception:                           # noqa: BLE001
                 continue
-            hf_store._entry(idx, m, r, run, man)
+            hf_store._entry(idx, m, r, run, man, repo=repo)
             added += 1
         try:
             api.create_commit(hf_store.REPO, repo_type="dataset", parent_commit=head, commit_message=f"prune: list rebuilt ({added} entries)",
