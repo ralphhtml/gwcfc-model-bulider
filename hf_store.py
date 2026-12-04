@@ -45,11 +45,17 @@ def _api():
     return api
 
 
-def read_list():
-    """The list as it is now, or an empty one."""
+def read_list(rev=None):
+    """The list as it is now (or at commit `rev`), or an empty one.
+
+    Read at the commit about to be built on (Dec 4, 2026): the main branch is served through a cache that can hand
+    back an older list, and a commit made on top of an old list dropped every model added since. Those models' old
+    runs were then never removed, and the dataset filled to Hugging Face's limit of a million files, after which
+    every upload failed."""
     import requests
+    url = f"https://huggingface.co/datasets/{REPO}/resolve/{rev}/models/list.json" if rev else f"{READ}/models/list.json"
     try:
-        r = requests.get(f"{READ}/models/list.json", params={"t": int(time.time())}, timeout=60,
+        r = requests.get(url, params={"t": int(time.time())}, timeout=60,
                          headers={"User-Agent": "gwcfc-model-builder"})
         if r.status_code == 200:
             return r.json()
@@ -97,6 +103,17 @@ def _entry(idx, model, region, run, man):
     return gone
 
 
+def run_folders(api, model, region, rev=None):
+    """The run folders (YYYYMMDD_HH) stored for a model and region, read from the dataset itself."""
+    import re
+    try:
+        return [x.path.rsplit("/", 1)[-1] for x in api.list_repo_tree(REPO, repo_type="dataset", path_in_repo=f"models/{model}/{region}",
+                                                                      revision=rev)
+                if re.fullmatch(r"\d{8}_\d{2}", x.path.rsplit("/", 1)[-1])]
+    except Exception:                                   # noqa: BLE001
+        return []
+
+
 def send_run(run_dir, model, region, run, log=print):
     """Uploads one run and lists it. Returns the number of files sent."""
     from huggingface_hub import CommitOperationAdd, CommitOperationDelete
@@ -113,8 +130,10 @@ def send_run(run_dir, model, region, run, log=print):
     api.preupload_lfs_files(REPO, additions=adds, repo_type="dataset")
     for attempt in range(12):
         head = api.repo_info(REPO, repo_type="dataset").sha
-        idx = read_list()
+        idx = read_list(head)
         gone = _entry(idx, model, region, run, man)
+        # Every other run folder of this model and region goes too, whatever the list remembers.
+        gone = sorted(set(gone) | set(r for r in run_folders(api, model, region, head) if r not in (idx["models"][model]["regions"][region].get("runs") or [])))
         ops = list(adds)
         ops.append(CommitOperationAdd(path_in_repo="models/list.json",
                                       path_or_fileobj=json.dumps(idx, separators=(",", ":")).encode()))

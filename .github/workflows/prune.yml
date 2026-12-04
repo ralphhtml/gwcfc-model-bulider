@@ -1,0 +1,36 @@
+name: Clear old runs from the store
+
+# Removes model runs nothing lists any more from the Hugging Face store and rebuilds its list (prune.py). Daily, and
+# by hand. Hugging Face allows a million files in one dataset; past that every upload fails (Dec 4, 2026).
+on:
+  schedule:
+    - cron: '17 5 * * *'
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: "Only say what would be removed"
+        default: "false"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: prune
+  cancel-in-progress: false
+
+jobs:
+  prune:
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+      - run: pip install -q -r requirements.txt
+      - env:
+          HF_TOKEN: ${{ secrets.HF_TOKEN }}
+          DRY: ${{ inputs.dry_run }}
+        run: |
+          if [ "$DRY" = "true" ]; then python3 prune.py --dry-run; else python3 prune.py; fi
