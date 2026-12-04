@@ -39,6 +39,88 @@ def repo_for(model):
 
 def read_base(repo):
     return f"https://huggingface.co/datasets/{repo}/resolve/main"
+
+
+# -- Archive: every past run of the models no one else keeps (Dec 4, 2026) -------------------------------------------
+# 58 of the site's models have public archives (NOAA's buckets and others) that the page reads by itself. These have
+# none: their sources keep a day or two, or the site makes them. Every run of theirs is also kept here, packed into ONE
+# file per run (about 5,000 pictures each, and a dataset holds at most a million files, which is what stopped every
+# upload on Dec 4). The page reads one picture out of a pack with a range request (assets/model_pack.js).
+#
+# A pack: b"GWPK", version (uint32 LE, 1), index length L (uint32 LE), then L bytes of JSON
+# {"v": 1, "files": {name: [offset, length], ...}} (offsets from the start of the file), then the files back to back.
+# Path in its dataset: <model>/<region>/<YYYYMM>/<run>.pack (a month folder stays far under 10,000 files).
+ARCHIVE_REPOS = [x.strip() for x in (os.environ.get("GWCFC_ARCHIVE_REPOS")
+                 or "gwcfc/gwcfc-archive-1,gwcfc/gwcfc-archive-2,gwcfc/gwcfc-archive-3,gwcfc/gwcfc-archive-4").split(",") if x.strip()]
+ARCHIVE_MODELS = set((os.environ.get("GWCFC_ARCHIVE_MODELS") or
+                      "aigefs aigefsspr aromearctic cansips cfsmon cmce cmcext dkss dmiwam dmiwamdw dmiwamnsb ecmwfens ewam "
+                      "fens gem geos gfssat glwu gwam gwcfm hgefs hgefsspr hrdps hrrrakprs iconch1 iconch2 icond2 iconeu meps "
+                      "mpashtpo mpasrn naefs navgem rdps refs refspmmn refssprd rrfs rrfssub ukv wn2 woofnam").split())
+
+
+def archive_repo_for(model):
+    """The archive dataset a model's packs go in: the same one every time."""
+    h = 0
+    for c in model:
+        h = (h * 31 + ord(c)) & 0xFFFFFFFF
+    return ARCHIVE_REPOS[h % len(ARCHIVE_REPOS)]
+
+
+def archive_path(model, region, run):
+    return f"{model}/{region}/{run[:6]}/{run}.pack"
+
+
+def pack_run(run_dir, out_path):
+    """Writes every file of a run into one pack (layout above). Returns (files, bytes)."""
+    import struct
+    names = sorted(n for n in os.listdir(run_dir)
+                   if not n.startswith(".") and os.path.isfile(os.path.join(run_dir, n)))
+    sizes = [os.path.getsize(os.path.join(run_dir, n)) for n in names]
+    # The index holds absolute offsets, which depend on its own length: settle that first (two passes are enough).
+    head = 12
+    for _ in range(3):
+        files, off = {}, head
+        for n, s in zip(names, sizes):
+            files[n] = [off, s]
+            off += s
+        idx = json.dumps({"v": 1, "files": files}, separators=(",", ":")).encode()
+        if 12 + len(idx) == head:
+            break
+        head = 12 + len(idx)
+    with open(out_path, "wb") as out:
+        out.write(b"GWPK" + struct.pack("<II", 1, len(idx)))
+        out.write(idx)
+        for n in names:
+            with open(os.path.join(run_dir, n), "rb") as fh:
+                while True:
+                    b = fh.read(1 << 20)
+                    if not b:
+                        break
+                    out.write(b)
+    return len(names), os.path.getsize(out_path)
+
+
+def archive_run(run_dir, model, region, run, log=print):
+    """Packs a run and sends it to its archive dataset. Returns that dataset's name."""
+    import tempfile
+    from huggingface_hub import CommitOperationAdd
+    repo = archive_repo_for(model)
+    api = _api(repo)
+    fd, tmp = tempfile.mkstemp(suffix=".pack")
+    os.close(fd)
+    try:
+        n, size = pack_run(run_dir, tmp)
+        op = CommitOperationAdd(path_in_repo=archive_path(model, region, run), path_or_fileobj=tmp)
+        api.preupload_lfs_files(repo, additions=[op], repo_type="dataset")
+        if not _commit(api, repo, [op], f"archive {model}/{region} {run}"):
+            raise RuntimeError("commit did not go through")
+        log(f"archived ({repo}): {model}/{region} {run}, {n} files in one pack of {size / 1e6:.0f} MB")
+        return repo
+    finally:
+        try:
+            os.remove(tmp)
+        except OSError:
+            pass
 KEEP_RUNS = int(os.environ.get("GWCFC_HF_KEEP") or "1")
 READ = f"https://huggingface.co/datasets/{REPO}/resolve/main"
 
@@ -95,7 +177,14 @@ def has(model, region, run):
     return e.get("run") == run or run in (e.get("runs") or [])
 
 
-def _entry(idx, model, region, run, man, repo=None):
+def _mark_arc(ent, run, arc):
+    """The list entry says where its archive is and its first run ("arc": {"repo", "from"}): the page's "how far back"."""
+    cur = ent.get("arc") if isinstance(ent.get("arc"), dict) else {}
+    frm = cur.get("from") if cur.get("repo") == arc and cur.get("from") else run
+    ent["arc"] = {"repo": arc, "from": min(frm, run)}
+
+
+def _entry(idx, model, region, run, man, repo=None, arc=None):
     models = idx.setdefault("models", {})
     head = models.get(model)
     if not isinstance(head, dict):
@@ -125,6 +214,8 @@ def _entry(idx, model, region, run, man, repo=None):
         else:
             ent.pop("ext", None)
     ent["runs"] = keep
+    if arc:
+        _mark_arc(ent, run, arc)
     for k in ("partial", "hours_done", "hours_planned", "slim"):
         ent.pop(k, None)
     regions[region] = ent
@@ -183,11 +274,18 @@ def send_run(run_dir, model, region, run, log=print):
     ops = list(adds) + [CommitOperationDelete(path_in_repo=f"models/{model}/{region}/{g}/", is_folder=True) for g in older if g not in keep_old]
     if not _commit(api, repo, ops, f"{model}/{region} {run}"):
         raise RuntimeError(f"Hugging Face commit of {model}/{region} {run} did not go through")
+    # 1b. The archive copy, for the models no public archive keeps. A failure here never stops the run being listed.
+    arc = None
+    if model in ARCHIVE_MODELS and ARCHIVE_REPOS:
+        try:
+            arc = archive_run(run_dir, model, region, run, log=log)
+        except Exception as e:                          # noqa: BLE001
+            log(f"archive of {model}/{region} {run} failed ({type(e).__name__}), the run is listed anyway")
     # 2. The list (in REPO), naming the dataset; this model and region's runs still in REPO go in the same commit.
     for attempt in range(12):
         head = api.repo_info(REPO, repo_type="dataset").sha
         idx = read_list(head)
-        _entry(idx, model, region, run, man, repo=repo)
+        _entry(idx, model, region, run, man, repo=repo, arc=arc)
         ops = [CommitOperationAdd(path_in_repo="models/list.json", path_or_fileobj=json.dumps(idx, separators=(",", ":")).encode())]
         if repo != REPO:
             ops += [CommitOperationDelete(path_in_repo=f"models/{model}/{region}/{g}/", is_folder=True)

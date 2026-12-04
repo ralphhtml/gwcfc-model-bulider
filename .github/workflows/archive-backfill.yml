@@ -1,0 +1,35 @@
+name: Start the model archive
+
+# Packs the runs stored now of the models no public archive keeps into the archive datasets (archive_backfill.py), so
+# the archive starts with them. New runs are archived as they upload (hf_store.send_run). Safe to run again.
+on:
+  # A push that changes trigger/archive runs it (model names in the file, if any, limit it to those).
+  push:
+    branches: [main]
+    paths: ["trigger/archive"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: archive-backfill
+  cancel-in-progress: false
+
+jobs:
+  backfill:
+    runs-on: ubuntu-latest
+    timeout-minutes: 300
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+      - run: pip install -q huggingface_hub requests
+      - env:
+          HF_TOKEN: ${{ secrets.HF_TOKEN }}
+        run: |
+          ONLY=""
+          if [ "${{ github.event_name }}" = "push" ]; then ONLY=$(grep -v '^run ' trigger/archive 2>/dev/null | tr -cs 'a-z0-9' ' '); fi
+          python3 archive_backfill.py $ONLY
