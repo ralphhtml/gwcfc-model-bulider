@@ -37,6 +37,8 @@
     {"t": "gefsspr/conus", "ready_min": 366, "cycles": [0, 6, 12, 18]},
     {"t": "gefs0p25/conus", "ready_min": 366, "cycles": [0, 6, 12, 18]},
     {"t": "iconeps/conus", "ready_min": 360, "cycles": [0, 12]},
+    {"t": "icon/conus", "ready_min": 300, "cycles": [0, 12]},
+    {"t": "icon/tropics", "ready_min": 300, "cycles": [0, 12]},
     {"t": "ecmwfaifs/conus", "ready_min": 420, "cycles": [0, 12]},
     {"t": "ukmo/conus", "ready_min": 461, "cycles": [0, 12]},
     {"t": "ecmwf/conus", "ready_min": 475, "cycles": [0, 12]},
