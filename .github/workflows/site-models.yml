@@ -81,11 +81,10 @@ jobs:
             echo "due=true" >> "$GITHUB_OUTPUT"
           fi
       - uses: actions/checkout@v4
+        if: steps.due.outputs.due == 'true'
         with:
           repository: ralphhtml/GWCFCRadar
           token: ${{ secrets.SITE_REPO_TOKEN || secrets.SITE_DISPATCH_TOKEN }}
-        if: steps.due.outputs.due == 'true'
-        with:
           sparse-checkout: tools/site-models.py
           sparse-checkout-cone-mode: false
       - name: Build
