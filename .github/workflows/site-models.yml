@@ -1,0 +1,131 @@
+# MOVED FROM GWCFCRadar (Dec 5, 2026). GitHub Actions minutes are free on public repos; GWCFCRadar's ran out.
+# The site's code is NOT in this repo: the job fetches it from GWCFCRadar when it runs (SITE_REPO_TOKEN, a token that
+# can read it; SITE_PUSH_TOKEN, one that can also write, for jobs that commit back) and the runner is thrown away after.
+# Everything the job's steps print is sealed: encrypted (AES-256) into the run's "sealed-logs" artifact, with only
+# ::error / ::warning / ::notice lines shown. The key is derived from GWCFC_UPLOAD_KEY (unseal-logs.py opens them).
+# Secrets: the same names as in GWCFCRadar, added here (Settings, Secrets and variables, Actions).
+name: "Site: Site Models"
+
+# Twice a day, after ECMWF's 00Z and 12Z ensembles are out: tools/site-models.py builds the models a browser cannot read
+# by itself (ECMWF ENS and AIFS ENS mean and spread, GFS and GEFS-mean waves, NAVGEM, FNMOC ENS) as small files cut to
+# North America and the Atlantic, and copies each to radar.gwcfc.net/sitemodels/<model>/, where Run Models reads them
+# (assets/model_direct.json). A model that fails this time keeps the copy already on the site. Also runs once by itself
+# when this file or the builder changes on main. No keys, no paid services; about 15 minutes a run. Uses the same
+# SiteGround SSH secrets as the publish (deploy-siteground.yml keeps /sitemodels/ on --delete).
+
+# Hourly (Dec 4, 2026): GitHub skipped most of the twice-daily slots on this busy repository (one run between Dec 1
+# and Dec 4), so the job now looks every hour and builds only when the site lacks the newest ECMWF run (the Due step,
+# against sitemodels/built.json). A skipped hour now costs an hour, not half a day.
+on:
+  schedule:
+    - cron: '23 * * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: site-models
+  cancel-in-progress: false
+
+defaults:
+  run:
+    shell: bash /tmp/sealrun.sh {0}
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    env:
+      SG_HOST: ${{ secrets.SG_HOST }}
+      SG_USER: ${{ secrets.SG_USER }}
+      SG_PORT: ${{ secrets.SG_PORT }}
+      SG_KEY: ${{ secrets.SG_KEY }}
+      SG_KEY_PASSPHRASE: ${{ secrets.SG_KEY_PASSPHRASE }}
+      SG_DIR: www/radar.gwcfc.net/public_html
+    steps:
+      - name: Seal the logs
+        shell: bash
+        env:
+          GWCFC_UPLOAD_KEY: ${{ secrets.GWCFC_UPLOAD_KEY }}
+        run: |
+          body=$(printf '%s\n' "$GWCFC_UPLOAD_KEY" | grep -v -- '-----' | tr -d ' \r\n')
+          umask 077; mkdir -p /tmp/sealed-logs
+          if [ -n "$body" ]; then printf '%s' "$body" | sha256sum | cut -d' ' -f1 | tr -d '\n' > /tmp/.sealpass; else : > /tmp/.sealpass; fi
+          cat > /tmp/sealrun.sh <<'SEAL'
+          #!/bin/bash
+          # Runs one step with its output encrypted; only GitHub annotation lines are shown.
+          n=$(date +%s%N); plain="/tmp/sealed-logs/.$n.txt"
+          bash --noprofile --norc -eo pipefail "$1" > "$plain" 2>&1
+          code=$?
+          grep -E '^::(error|warning|notice)' "$plain" || true
+          if [ -s /tmp/.sealpass ]; then
+            openssl enc -aes-256-cbc -pbkdf2 -iter 200000 -pass file:/tmp/.sealpass -in "$plain" -out "/tmp/sealed-logs/$n-$GITHUB_JOB.log.enc"
+          fi
+          rm -f "$plain"
+          echo "Step finished (exit $code). Its output is sealed."
+          exit $code
+          SEAL
+          chmod +x /tmp/sealrun.sh
+      - name: Due
+        id: due
+        run: |
+          # The newest ECMWF run that should be out: 00Z and 12Z, about 9 hours after their time.
+          WANT=$(python3 -c "import datetime as d; t=d.datetime.now(d.timezone.utc)-d.timedelta(hours=9); t=t.replace(hour=t.hour-t.hour%12); print(t.strftime('%Y%m%d_%H'))")
+          echo "want=$WANT" >> "$GITHUB_OUTPUT"
+          HAVE=$(curl -fsSL "https://radar.gwcfc.net/sitemodels/built.json?t=$(date +%s)" 2>/dev/null | python3 -c "import json,sys; print(json.load(sys.stdin).get('ecmwf',''))" 2>/dev/null || true)
+          echo "Newest run due: $WANT, on the site: ${HAVE:-none}"
+          if [ "${{ github.event_name }}" = "schedule" ] && [ -n "$HAVE" ] && [ "$HAVE" \> "$WANT" -o "$HAVE" = "$WANT" ]; then
+            echo "due=false" >> "$GITHUB_OUTPUT"; echo "Up to date: nothing to build."
+          else
+            echo "due=true" >> "$GITHUB_OUTPUT"
+          fi
+      - uses: actions/checkout@v4
+        with:
+          repository: ralphhtml/GWCFCRadar
+          token: ${{ secrets.SITE_REPO_TOKEN || secrets.SITE_DISPATCH_TOKEN }}
+        if: steps.due.outputs.due == 'true'
+        with:
+          sparse-checkout: tools/site-models.py
+          sparse-checkout-cone-mode: false
+      - name: Build
+        if: steps.due.outputs.due == 'true'
+        run: |
+          pip install -q eccodes numpy
+          python3 tools/site-models.py "$RUNNER_TEMP/out"
+          du -sh "$RUNNER_TEMP/out"/*
+      - name: Copy to the site
+        if: steps.due.outputs.due == 'true'
+        env:
+          WANT: ${{ steps.due.outputs.want }}
+        run: |
+          if [ -z "$SG_HOST" ] || [ -z "$SG_KEY" ] || [ -z "$SG_USER" ]; then echo "Skipped: no SiteGround secrets."; exit 0; fi
+          t() { printf '%s' "$1" | tr -d '[:space:]'; }
+          SG_HOST="$(t "$SG_HOST")"; P="$(t "$SG_PORT")"; SG_PORT="${P:-18765}"
+          mkdir -p ~/.ssh && chmod 700 ~/.ssh
+          printf '%s\n' "$SG_KEY" > ~/.ssh/sg && chmod 600 ~/.ssh/sg
+          if [ -n "$SG_KEY_PASSPHRASE" ]; then ssh-keygen -p -q -P "$SG_KEY_PASSPHRASE" -N '' -f ~/.ssh/sg; fi
+          for i in 1 2 3; do ssh-keyscan -T 15 -p "$SG_PORT" "$SG_HOST" >> ~/.ssh/known_hosts 2>/dev/null && break; sleep 5; done
+          E="ssh -i $HOME/.ssh/sg -p $SG_PORT -o StrictHostKeyChecking=yes"
+          ssh -i ~/.ssh/sg -p "$SG_PORT" -o StrictHostKeyChecking=yes "$SG_USER@$SG_HOST" "mkdir -p $SG_DIR/sitemodels"
+          # One model at a time, each replacing only its own folder, so the old run goes only once the new one is up
+          # (--delete-after) and a model this run could not build is left as it was.
+          for d in "$RUNNER_TEMP/out"/*/; do
+            m=$(basename "$d")
+            rsync -rtz --delete-after -e "$E" "$d" "$SG_USER@$SG_HOST:$SG_DIR/sitemodels/$m/" && echo "copied $m"
+          done
+          # What was built, for the Due step of the next hour.
+          printf '{"ecmwf":"%s","at":"%s"}\n' "$WANT" "$(date -u +%FT%TZ)" > "$RUNNER_TEMP/built.json"
+          rsync -tz -e "$E" "$RUNNER_TEMP/built.json" "$SG_USER@$SG_HOST:$SG_DIR/sitemodels/built.json" && echo "stamped $WANT"
+          rm -f ~/.ssh/sg
+
+      - name: Keep the sealed logs
+        if: always()
+        continue-on-error: true
+        uses: actions/upload-artifact@v4
+        with:
+          name: sealed-logs-${{ github.job }}-${{ github.run_attempt }}
+          path: /tmp/sealed-logs/*.enc
+          retention-days: 7
+          if-no-files-found: ignore
+

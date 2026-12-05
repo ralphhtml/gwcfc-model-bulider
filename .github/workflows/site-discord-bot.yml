@@ -1,0 +1,155 @@
+# MOVED FROM GWCFCRadar (Dec 5, 2026). GitHub Actions minutes are free on public repos; GWCFCRadar's ran out.
+# The site's code is NOT in this repo: the job fetches it from GWCFCRadar when it runs (SITE_REPO_TOKEN, a token that
+# can read it; SITE_PUSH_TOKEN, one that can also write, for jobs that commit back) and the runner is thrown away after.
+# Everything the job's steps print is sealed: encrypted (AES-256) into the run's "sealed-logs" artifact, with only
+# ::error / ::warning / ::notice lines shown. The key is derived from GWCFC_UPLOAD_KEY (unseal-logs.py opens them).
+# Secrets: the same names as in GWCFCRadar, added here (Settings, Secrets and variables, Actions).
+name: "Site: Discord bot (Asturio)"
+
+# Runs the Asturio Discord bot (services/bot) on GitHub's machines, all day.
+#
+# A GitHub Actions job can run for at most 6 hours, so each run keeps the bot up for 5 h 50 min and then stops it
+# cleanly; a new run starts every 6 hours and takes over (the concurrency group below makes it wait for the old one
+# to finish, so two copies never answer at once). Expect a gap of a few minutes at each hand-over.
+#
+# What the bot remembers between runs (which office alerts and tropical outlooks it has already posted) is kept in
+# GitHub's cache, so a new run does not post them all again.
+#
+# Settings (Settings, Secrets and variables, Actions):
+#   secrets  DISCORD_TOKEN, DISCORD_CLIENT_ID                      required
+#            FIREBASE_BOT_EMAIL, FIREBASE_BOT_PASSWORD             the economy and the radar chat link
+#            GEMINI_API_KEY, STATUS_PASSWORD                       optional
+#   variables (or secrets) DISCORD_GUILD_ID, DISCORD_OWNER_ID, CHAT_CHANNEL_ID, ROSTER_SWEEP, OFFICE_ALERTS,
+#            TROPICAL_OUTLOOKS, ASTURIO_WORKER, SITE_URL            optional
+#
+# Run the bot in one place only: if it is also running on a computer, stop that one first, or every command is
+# answered twice.
+
+on:
+  schedule:
+    - cron: '7 */6 * * *'
+  workflow_dispatch:          # start it now, from the Actions tab
+  # Also started when the bot changes on main (this file, its code, or its picture), so a fix reaches Discord at once
+  # instead of at the next six-hour mark. A run started this way replaces the one already going (see the concurrency
+  # group below): that is the restart.
+
+permissions:
+  contents: read
+
+# One copy at a time. A scheduled or hand-started run waits for the one going to hand over; a run started by a change
+# to the bot stops the old copy instead, or the new code would wait up to six hours. The stopped run still keeps what
+# the bot remembers (its last step runs even when cancelled).
+concurrency:
+  group: discord-bot
+  cancel-in-progress: false
+
+defaults:
+  run:
+    shell: bash /tmp/sealrun.sh {0}
+
+jobs:
+  bot:
+    runs-on: ubuntu-latest
+    timeout-minutes: 358
+    steps:
+      - name: Seal the logs
+        shell: bash
+        env:
+          GWCFC_UPLOAD_KEY: ${{ secrets.GWCFC_UPLOAD_KEY }}
+        run: |
+          body=$(printf '%s\n' "$GWCFC_UPLOAD_KEY" | grep -v -- '-----' | tr -d ' \r\n')
+          umask 077; mkdir -p /tmp/sealed-logs
+          if [ -n "$body" ]; then printf '%s' "$body" | sha256sum | cut -d' ' -f1 | tr -d '\n' > /tmp/.sealpass; else : > /tmp/.sealpass; fi
+          cat > /tmp/sealrun.sh <<'SEAL'
+          #!/bin/bash
+          # Runs one step with its output encrypted; only GitHub annotation lines are shown.
+          n=$(date +%s%N); plain="/tmp/sealed-logs/.$n.txt"
+          bash --noprofile --norc -eo pipefail "$1" > "$plain" 2>&1
+          code=$?
+          grep -E '^::(error|warning|notice)' "$plain" || true
+          if [ -s /tmp/.sealpass ]; then
+            openssl enc -aes-256-cbc -pbkdf2 -iter 200000 -pass file:/tmp/.sealpass -in "$plain" -out "/tmp/sealed-logs/$n-$GITHUB_JOB.log.enc"
+          fi
+          rm -f "$plain"
+          echo "Step finished (exit $code). Its output is sealed."
+          exit $code
+          SEAL
+          chmod +x /tmp/sealrun.sh
+      - uses: actions/checkout@v4
+        with:
+          repository: ralphhtml/GWCFCRadar
+          token: ${{ secrets.SITE_REPO_TOKEN || secrets.SITE_DISPATCH_TOKEN }}
+
+      - uses: actions/setup-node@v5
+        with:
+          node-version: '22'
+          check-latest: true
+
+      - name: Install the bot's packages
+        working-directory: services/bot
+        run: npm ci --no-audit --no-fund
+
+      - name: Bring back what the bot remembers
+        uses: actions/cache/restore@v4
+        with:
+          path: |
+            ~/.gwcfc_office_alerts.json
+            ~/.gwcfc_two_posted.json
+          key: discord-bot-state-${{ github.run_id }}
+          restore-keys: discord-bot-state-
+
+      - name: Run the bot (5 h 50 min)
+        working-directory: services/bot
+        env:
+          DISCORD_TOKEN: ${{ secrets.DISCORD_TOKEN }}
+          DISCORD_CLIENT_ID: ${{ secrets.DISCORD_CLIENT_ID || vars.DISCORD_CLIENT_ID }}
+          DISCORD_GUILD_ID: ${{ secrets.DISCORD_GUILD_ID || vars.DISCORD_GUILD_ID }}
+          DISCORD_OWNER_ID: ${{ secrets.DISCORD_OWNER_ID || vars.DISCORD_OWNER_ID }}
+          CHAT_CHANNEL_ID: ${{ secrets.CHAT_CHANNEL_ID || vars.CHAT_CHANNEL_ID }}
+          ROSTER_SWEEP: ${{ secrets.ROSTER_SWEEP || vars.ROSTER_SWEEP }}
+          OFFICE_ALERTS: ${{ secrets.OFFICE_ALERTS || vars.OFFICE_ALERTS }}
+          TROPICAL_OUTLOOKS: ${{ secrets.TROPICAL_OUTLOOKS || vars.TROPICAL_OUTLOOKS }}
+          ASTURIO_WORKER: ${{ secrets.ASTURIO_WORKER || vars.ASTURIO_WORKER }}
+          SITE_URL: ${{ secrets.SITE_URL || vars.SITE_URL }}
+          FIREBASE_BOT_EMAIL: ${{ secrets.FIREBASE_BOT_EMAIL }}
+          FIREBASE_BOT_PASSWORD: ${{ secrets.FIREBASE_BOT_PASSWORD }}
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+          STATUS_PASSWORD: ${{ secrets.STATUS_PASSWORD }}
+          CHROME_PATH: /usr/bin/google-chrome
+        run: |
+          if [ -z "${DISCORD_TOKEN:-}" ] || [ -z "${DISCORD_CLIENT_ID:-}" ]; then
+            echo "::error title=Discord bot not configured::Add DISCORD_TOKEN and DISCORD_CLIENT_ID under Settings, Secrets and variables, Actions."
+            exit 1
+          fi
+          # Empty settings are left unset, so the bot's own defaults apply (an empty ASTURIO_WORKER would override its default).
+          for v in DISCORD_GUILD_ID DISCORD_OWNER_ID CHAT_CHANNEL_ID ROSTER_SWEEP OFFICE_ALERTS TROPICAL_OUTLOOKS ASTURIO_WORKER SITE_URL FIREBASE_BOT_EMAIL FIREBASE_BOT_PASSWORD GEMINI_API_KEY STATUS_PASSWORD; do
+            [ -z "${!v:-}" ] && unset "$v"
+          done
+          # Stopped after 5 h 50 min (exit 124), which is the plan, not a failure.
+          set +e
+          timeout --signal=TERM 350m node asturio-bot.mjs
+          code=$?
+          set -e
+          if [ "$code" = "124" ] || [ "$code" = "143" ]; then echo "Hand-over time: stopping for the next run."; exit 0; fi
+          exit $code
+
+      - name: Keep what the bot remembers
+        if: always()
+        continue-on-error: true   # nothing to keep yet on a first run
+        uses: actions/cache/save@v4
+        with:
+          path: |
+            ~/.gwcfc_office_alerts.json
+            ~/.gwcfc_two_posted.json
+          key: discord-bot-state-${{ github.run_id }}
+
+      - name: Keep the sealed logs
+        if: always()
+        continue-on-error: true
+        uses: actions/upload-artifact@v4
+        with:
+          name: sealed-logs-${{ github.job }}-${{ github.run_attempt }}
+          path: /tmp/sealed-logs/*.enc
+          retention-days: 7
+          if-no-files-found: ignore
+

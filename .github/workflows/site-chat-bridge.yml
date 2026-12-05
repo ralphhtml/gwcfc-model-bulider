@@ -1,0 +1,106 @@
+# MOVED FROM GWCFCRadar (Dec 5, 2026). GitHub Actions minutes are free on public repos; GWCFCRadar's ran out.
+# The site's code is NOT in this repo: the job fetches it from GWCFCRadar when it runs (SITE_REPO_TOKEN, a token that
+# can read it; SITE_PUSH_TOKEN, one that can also write, for jobs that commit back) and the runner is thrown away after.
+# Everything the job's steps print is sealed: encrypted (AES-256) into the run's "sealed-logs" artifact, with only
+# ::error / ::warning / ::notice lines shown. The key is derived from GWCFC_UPLOAD_KEY (unseal-logs.py opens them).
+# Secrets: the same names as in GWCFCRadar, added here (Settings, Secrets and variables, Actions).
+name: "Site: Discord chat bridge"
+
+# Carries messages from the Discord channel onto the radar's Live Chat.
+#
+# Messages going the other way (radar -> Discord) do not use this at all: the
+# website posts those straight to the webhook and they arrive instantly. This
+# is only the return direction, which a webhook cannot do - a webhook can post
+# into a channel but Discord gives it no way to read one.
+#
+# Five minutes is the shortest schedule GitHub offers, and busy periods delay
+# it further, so expect a Discord message to appear on the map within about
+# five minutes. For ~1 minute instead, deploy services/chat-bridge/ to Cloudflare
+# (see services/chat-bridge/README.md) - same code, faster timer.
+
+on:
+  schedule:
+    - cron: '*/5 * * * *'
+  workflow_dispatch:          # run it now, from the Actions tab
+
+# Nothing here writes to the repo.
+permissions:
+  contents: read
+
+# Never let two runs poll at once: both would read the same cursor and relay
+# the same messages twice.
+concurrency:
+  group: discord-chat-bridge
+  cancel-in-progress: false
+
+defaults:
+  run:
+    shell: bash /tmp/sealrun.sh {0}
+
+jobs:
+  relay:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Seal the logs
+        shell: bash
+        env:
+          GWCFC_UPLOAD_KEY: ${{ secrets.GWCFC_UPLOAD_KEY }}
+        run: |
+          body=$(printf '%s\n' "$GWCFC_UPLOAD_KEY" | grep -v -- '-----' | tr -d ' \r\n')
+          umask 077; mkdir -p /tmp/sealed-logs
+          if [ -n "$body" ]; then printf '%s' "$body" | sha256sum | cut -d' ' -f1 | tr -d '\n' > /tmp/.sealpass; else : > /tmp/.sealpass; fi
+          cat > /tmp/sealrun.sh <<'SEAL'
+          #!/bin/bash
+          # Runs one step with its output encrypted; only GitHub annotation lines are shown.
+          n=$(date +%s%N); plain="/tmp/sealed-logs/.$n.txt"
+          bash --noprofile --norc -eo pipefail "$1" > "$plain" 2>&1
+          code=$?
+          grep -E '^::(error|warning|notice)' "$plain" || true
+          if [ -s /tmp/.sealpass ]; then
+            openssl enc -aes-256-cbc -pbkdf2 -iter 200000 -pass file:/tmp/.sealpass -in "$plain" -out "/tmp/sealed-logs/$n-$GITHUB_JOB.log.enc"
+          fi
+          rm -f "$plain"
+          echo "Step finished (exit $code). Its output is sealed."
+          exit $code
+          SEAL
+          chmod +x /tmp/sealrun.sh
+      - uses: actions/checkout@v4
+        with:
+          repository: ralphhtml/GWCFCRadar
+          token: ${{ secrets.SITE_REPO_TOKEN || secrets.SITE_DISPATCH_TOKEN }}
+
+      - uses: actions/setup-node@v5
+        with:
+          node-version: '22'
+          # check-latest: always the newest patch of the line, so a security
+          # release (like Node's of 21 October 2026) is picked up on the next run.
+          check-latest: true
+
+      # Not being set up and being broken are different things, and only one of
+      # them is worth a red run. This fires every five minutes, so when the
+      # secrets are absent it was posting roughly 288 failures a day: enough to
+      # bury a real fault and to spend Actions minutes proving the same point
+      # over and over. Missing configuration now ends the run quietly with a
+      # notice saying what to add. A genuine relay failure still exits non-zero
+      # from poll.mjs and still shows up red.
+      - name: Relay new Discord messages to the radar
+        env:
+          DISCORD_TOKEN: ${{ secrets.DISCORD_TOKEN }}
+          CHAT_CHANNEL_ID: ${{ secrets.CHAT_CHANNEL_ID }}
+        run: |
+          if [ -z "${DISCORD_TOKEN:-}" ] || [ -z "${CHAT_CHANNEL_ID:-}" ]; then
+            echo "::notice title=Discord bridge not configured::Set DISCORD_TOKEN and CHAT_CHANNEL_ID under Settings, Secrets and variables, Actions. Until then the Discord to radar direction stays off. Radar to Discord is unaffected: it posts straight to the webhook."
+            exit 0
+          fi
+          node services/chat-bridge/poll.mjs
+
+      - name: Keep the sealed logs
+        if: always()
+        continue-on-error: true
+        uses: actions/upload-artifact@v4
+        with:
+          name: sealed-logs-${{ github.job }}-${{ github.run_attempt }}
+          path: /tmp/sealed-logs/*.enc
+          retention-days: 7
+          if-no-files-found: ignore
+
