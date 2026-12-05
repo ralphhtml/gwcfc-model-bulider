@@ -1,0 +1,103 @@
+# MOVED FROM GWCFCRadar (Dec 5, 2026). GitHub Actions minutes are free on public repos; GWCFCRadar's ran out.
+# The site's code is NOT in this repo: the job fetches it from GWCFCRadar when it runs (SITE_REPO_TOKEN, a token that
+# can read it; SITE_PUSH_TOKEN, one that can also write, for jobs that commit back) and the runner is thrown away after.
+# Everything the job's steps print is sealed: encrypted (AES-256) into the run's "sealed-logs" artifact, with only
+# ::error / ::warning / ::notice lines shown. The key is derived from GWCFC_UPLOAD_KEY (unseal-logs.py opens them).
+# Secrets: the same names as in GWCFCRadar, added here (Settings, Secrets and variables, Actions).
+name: "Site: Sync WxTools colour tables"
+
+# Copies every colour table on WxTools (www.wxtools.org) into
+# assets/wxtools-palettes.json once a week, so tables added there show up in
+# the app's WxTools Library (Settings > Radar Colors) on their own. The app
+# only ever reads that file from this site; it never contacts WxTools.
+#
+# A commit made with the built-in token does not start other workflows, so
+# the publish workflow is started by hand afterwards (workflow_dispatch is
+# the one trigger that token is allowed to fire).
+
+on:
+  schedule:
+    - cron: '17 6 * * 1'   # Mondays, 06:17 UTC
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+defaults:
+  run:
+    shell: bash /tmp/sealrun.sh {0}
+
+jobs:
+  sync:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Seal the logs
+        shell: bash
+        env:
+          GWCFC_UPLOAD_KEY: ${{ secrets.GWCFC_UPLOAD_KEY }}
+        run: |
+          body=$(printf '%s\n' "$GWCFC_UPLOAD_KEY" | grep -v -- '-----' | tr -d ' \r\n')
+          umask 077; mkdir -p /tmp/sealed-logs
+          if [ -n "$body" ]; then printf '%s' "$body" | sha256sum | cut -d' ' -f1 | tr -d '\n' > /tmp/.sealpass; else : > /tmp/.sealpass; fi
+          cat > /tmp/sealrun.sh <<'SEAL'
+          #!/bin/bash
+          # Runs one step with its output encrypted; only GitHub annotation lines are shown.
+          n=$(date +%s%N); plain="/tmp/sealed-logs/.$n.txt"
+          bash --noprofile --norc -eo pipefail "$1" > "$plain" 2>&1
+          code=$?
+          grep -E '^::(error|warning|notice)' "$plain" || true
+          if [ -s /tmp/.sealpass ]; then
+            openssl enc -aes-256-cbc -pbkdf2 -iter 200000 -pass file:/tmp/.sealpass -in "$plain" -out "/tmp/sealed-logs/$n-$GITHUB_JOB.log.enc"
+          fi
+          rm -f "$plain"
+          echo "Step finished (exit $code). Its output is sealed."
+          exit $code
+          SEAL
+          chmod +x /tmp/sealrun.sh
+      - uses: actions/checkout@v4
+        with:
+          repository: ralphhtml/GWCFCRadar
+          token: ${{ secrets.SITE_PUSH_TOKEN || secrets.SITE_REPO_TOKEN }}
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          # check-latest: always the newest patch of the line, so a security
+          # release (like Node's of 21 October 2026) is picked up on the next run.
+          check-latest: true
+
+      - name: Read every WxTools table
+        run: node tools/fetch-wxtools.mjs
+
+      - name: Commit if anything changed
+        id: commit
+        run: |
+          git config user.name  "github-actions[bot]"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+          # The file carries the time it was read; a run with no new tables
+          # changes only that, which is not worth a commit or a deploy.
+          if git cat-file -e HEAD:assets/wxtools-palettes.json 2>/dev/null && node -e '
+              const {execSync}=require("child_process");
+              const old=JSON.parse(execSync("git show HEAD:assets/wxtools-palettes.json").toString());
+              const now=JSON.parse(require("fs").readFileSync("assets/wxtools-palettes.json","utf8"));
+              delete old.fetched; delete now.fetched;
+              process.exit(JSON.stringify(old)===JSON.stringify(now)?0:1);'; then
+            echo "No new tables"
+            echo "changed=false" >> $GITHUB_OUTPUT
+            exit 0
+          fi
+          git add assets/wxtools-palettes.json
+          git commit -m "Sync WxTools colour tables"
+          git push
+          echo "changed=true" >> $GITHUB_OUTPUT
+
+      - name: Keep the sealed logs
+        if: always()
+        continue-on-error: true
+        uses: actions/upload-artifact@v4
+        with:
+          name: sealed-logs-${{ github.job }}-${{ github.run_attempt }}
+          path: /tmp/sealed-logs/*.enc
+          retention-days: 7
+          if-no-files-found: ignore
+

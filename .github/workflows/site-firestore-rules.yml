@@ -1,0 +1,94 @@
+# MOVED FROM GWCFCRadar (Dec 5, 2026). GitHub Actions minutes are free on public repos; GWCFCRadar's ran out.
+# The site's code is NOT in this repo: the job fetches it from GWCFCRadar when it runs (SITE_REPO_TOKEN, a token that
+# can read it; SITE_PUSH_TOKEN, one that can also write, for jobs that commit back) and the runner is thrown away after.
+# Everything the job's steps print is sealed: encrypted (AES-256) into the run's "sealed-logs" artifact, with only
+# ::error / ::warning / ::notice lines shown. The key is derived from GWCFC_UPLOAD_KEY (unseal-logs.py opens them).
+# Secrets: the same names as in GWCFCRadar, added here (Settings, Secrets and variables, Actions).
+name: "Site: Test Firestore rules"
+
+# Every change to firebase/firestore.rules that lands on main is run through
+# Google's own rules emulator (tools/rules-test). Test only: this workflow
+# never publishes rules to the live database. The owner publishes rules by
+# hand in the Firebase console, when and if they choose to.
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    shell: bash /tmp/sealrun.sh {0}
+
+jobs:
+  rules:
+    runs-on: ubuntu-latest
+    env:
+      FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: true
+    steps:
+      - name: Seal the logs
+        shell: bash
+        env:
+          GWCFC_UPLOAD_KEY: ${{ secrets.GWCFC_UPLOAD_KEY }}
+        run: |
+          body=$(printf '%s\n' "$GWCFC_UPLOAD_KEY" | grep -v -- '-----' | tr -d ' \r\n')
+          umask 077; mkdir -p /tmp/sealed-logs
+          if [ -n "$body" ]; then printf '%s' "$body" | sha256sum | cut -d' ' -f1 | tr -d '\n' > /tmp/.sealpass; else : > /tmp/.sealpass; fi
+          cat > /tmp/sealrun.sh <<'SEAL'
+          #!/bin/bash
+          # Runs one step with its output encrypted; only GitHub annotation lines are shown.
+          n=$(date +%s%N); plain="/tmp/sealed-logs/.$n.txt"
+          bash --noprofile --norc -eo pipefail "$1" > "$plain" 2>&1
+          code=$?
+          grep -E '^::(error|warning|notice)' "$plain" || true
+          if [ -s /tmp/.sealpass ]; then
+            openssl enc -aes-256-cbc -pbkdf2 -iter 200000 -pass file:/tmp/.sealpass -in "$plain" -out "/tmp/sealed-logs/$n-$GITHUB_JOB.log.enc"
+          fi
+          rm -f "$plain"
+          echo "Step finished (exit $code). Its output is sealed."
+          exit $code
+          SEAL
+          chmod +x /tmp/sealrun.sh
+      - uses: actions/checkout@v4
+        with:
+          repository: ralphhtml/GWCFCRadar
+          token: ${{ secrets.SITE_REPO_TOKEN || secrets.SITE_DISPATCH_TOKEN }}
+
+      - uses: actions/setup-node@v4
+        with:
+          # 22, not 20: Node 20 is past its end of life and gets no security fixes.
+          node-version: '22'
+          # check-latest: always the newest patch of the line, so a security
+          # release (like Node's of 21 October 2026) is picked up on the next run.
+          check-latest: true
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21'
+
+      - name: Install the rules emulator
+        working-directory: tools/rules-test
+        run: npm i --no-save firebase-tools@13 @firebase/rules-unit-testing@3 firebase@10
+
+      # The Firebase CLI refuses a rules file outside the folder it runs in
+      # ("is outside of project directory"), which failed every run. The
+      # real file is copied in beside firebase.json first.
+      - name: Put the rules beside firebase.json
+        run: cp firebase/firestore.rules tools/rules-test/firestore.rules
+
+      - name: Test the rules in the emulator
+        working-directory: tools/rules-test
+        run: npx firebase emulators:exec --project gwcfc-radar --only firestore "node test-rules.mjs"
+
+      - name: Keep the sealed logs
+        if: always()
+        continue-on-error: true
+        uses: actions/upload-artifact@v4
+        with:
+          name: sealed-logs-${{ github.job }}-${{ github.run_attempt }}
+          path: /tmp/sealed-logs/*.enc
+          retention-days: 7
+          if-no-files-found: ignore
+

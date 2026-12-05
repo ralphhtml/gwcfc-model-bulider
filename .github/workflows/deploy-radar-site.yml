@@ -5,7 +5,8 @@ name: Publish GWCFCRadar to SiteGround
 # failed. Every 10 minutes this checks GWCFCRadar's main branch; when there is a commit not yet published, it does
 # exactly what that deploy does (the steps below are copied from it). Run it by hand to publish at once.
 #
-# The site's code is fetched with a token and is never added to this repo. GitHub hides secret values in the logs.
+# The site's code is fetched with a token and is never added to this repo. What each step prints is sealed (encrypted
+# into the run's sealed-logs artifact; unseal-logs.py opens it), so the public log shows no file names or paths. GitHub hides secret values in the logs.
 #
 # Secrets (this repo: Settings, Secrets and variables, Actions), the same values as in GWCFCRadar:
 #   SG_HOST, SG_USER, SG_PORT, SG_KEY, SG_KEY_PASSPHRASE (only if the key has one)
@@ -27,6 +28,10 @@ permissions:
 concurrency:
   group: siteground
   cancel-in-progress: false
+
+defaults:
+  run:
+    shell: bash /tmp/sealrun.sh {0}
 
 jobs:
   publish:
@@ -65,6 +70,29 @@ jobs:
       # next publish.
       GWCFC_HOME_HIDDEN: '0'
     steps:
+      - name: Seal the logs
+        shell: bash
+        env:
+          GWCFC_UPLOAD_KEY: ${{ secrets.GWCFC_UPLOAD_KEY }}
+        run: |
+          body=$(printf '%s\n' "$GWCFC_UPLOAD_KEY" | grep -v -- '-----' | tr -d ' \r\n')
+          umask 077; mkdir -p /tmp/sealed-logs
+          if [ -n "$body" ]; then printf '%s' "$body" | sha256sum | cut -d' ' -f1 | tr -d '\n' > /tmp/.sealpass; else : > /tmp/.sealpass; fi
+          cat > /tmp/sealrun.sh <<'SEAL'
+          #!/bin/bash
+          # Runs one step with its output encrypted; only GitHub annotation lines are shown.
+          n=$(date +%s%N); plain="/tmp/sealed-logs/.$n.txt"
+          bash --noprofile --norc -eo pipefail "$1" > "$plain" 2>&1
+          code=$?
+          grep -E '^::(error|warning|notice)' "$plain" || true
+          if [ -s /tmp/.sealpass ]; then
+            openssl enc -aes-256-cbc -pbkdf2 -iter 200000 -pass file:/tmp/.sealpass -in "$plain" -out "/tmp/sealed-logs/$n-$GITHUB_JOB.log.enc"
+          fi
+          rm -f "$plain"
+          echo "Step finished (exit $code). Its output is sealed."
+          exit $code
+          SEAL
+          chmod +x /tmp/sealrun.sh
       - name: Check the key is set up
         id: gate
         run: |
@@ -398,3 +426,14 @@ jobs:
       - name: Forget the key
         if: always()
         run: rm -f ~/.ssh/sg
+
+      - name: Keep the sealed logs
+        if: always()
+        continue-on-error: true
+        uses: actions/upload-artifact@v4
+        with:
+          name: sealed-logs-${{ github.job }}-${{ github.run_attempt }}
+          path: /tmp/sealed-logs/*.enc
+          retention-days: 7
+          if-no-files-found: ignore
+

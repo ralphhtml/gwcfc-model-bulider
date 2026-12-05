@@ -1,0 +1,101 @@
+# MOVED FROM GWCFCRadar (Dec 5, 2026). GitHub Actions minutes are free on public repos; GWCFCRadar's ran out.
+# The site's code is NOT in this repo: the job fetches it from GWCFCRadar when it runs (SITE_REPO_TOKEN, a token that
+# can read it; SITE_PUSH_TOKEN, one that can also write, for jobs that commit back) and the runner is thrown away after.
+# Everything the job's steps print is sealed: encrypted (AES-256) into the run's "sealed-logs" artifact, with only
+# ::error / ::warning / ::notice lines shown. The key is derived from GWCFC_UPLOAD_KEY (unseal-logs.py opens them).
+# Secrets: the same names as in GWCFCRadar, added here (Settings, Secrets and variables, Actions).
+name: "Site: RAWS stations for Surface Obs"
+
+# Every hour: the newest two MADIS public mesonet files from NOAA (about 30 MB each, too big for the web host to read),
+# reduced by tools/madis-raws.py to the RAWS fire-weather stations (about 2,400, one small JSON file), which is copied
+# to radar.gwcfc.net/raws.json for the Surface Obs overlay. Uses the same SiteGround SSH secrets as the publish.
+
+on:
+  schedule:
+    - cron: '17 * * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: raws
+  cancel-in-progress: true
+
+defaults:
+  run:
+    shell: bash /tmp/sealrun.sh {0}
+
+jobs:
+  raws:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    env:
+      SG_HOST: ${{ secrets.SG_HOST }}
+      SG_USER: ${{ secrets.SG_USER }}
+      SG_PORT: ${{ secrets.SG_PORT }}
+      SG_KEY: ${{ secrets.SG_KEY }}
+      SG_KEY_PASSPHRASE: ${{ secrets.SG_KEY_PASSPHRASE }}
+      SG_DIR: www/radar.gwcfc.net/public_html
+    steps:
+      - name: Seal the logs
+        shell: bash
+        env:
+          GWCFC_UPLOAD_KEY: ${{ secrets.GWCFC_UPLOAD_KEY }}
+        run: |
+          body=$(printf '%s\n' "$GWCFC_UPLOAD_KEY" | grep -v -- '-----' | tr -d ' \r\n')
+          umask 077; mkdir -p /tmp/sealed-logs
+          if [ -n "$body" ]; then printf '%s' "$body" | sha256sum | cut -d' ' -f1 | tr -d '\n' > /tmp/.sealpass; else : > /tmp/.sealpass; fi
+          cat > /tmp/sealrun.sh <<'SEAL'
+          #!/bin/bash
+          # Runs one step with its output encrypted; only GitHub annotation lines are shown.
+          n=$(date +%s%N); plain="/tmp/sealed-logs/.$n.txt"
+          bash --noprofile --norc -eo pipefail "$1" > "$plain" 2>&1
+          code=$?
+          grep -E '^::(error|warning|notice)' "$plain" || true
+          if [ -s /tmp/.sealpass ]; then
+            openssl enc -aes-256-cbc -pbkdf2 -iter 200000 -pass file:/tmp/.sealpass -in "$plain" -out "/tmp/sealed-logs/$n-$GITHUB_JOB.log.enc"
+          fi
+          rm -f "$plain"
+          echo "Step finished (exit $code). Its output is sealed."
+          exit $code
+          SEAL
+          chmod +x /tmp/sealrun.sh
+      - uses: actions/checkout@v4
+        with:
+          repository: ralphhtml/GWCFCRadar
+          token: ${{ secrets.SITE_REPO_TOKEN || secrets.SITE_DISPATCH_TOKEN }}
+          sparse-checkout: tools/madis-raws.py
+          sparse-checkout-cone-mode: false
+      - name: Fetch and reduce
+        run: |
+          pip install -q netCDF4
+          BASE=https://madis-data.ncep.noaa.gov/madisPublic1/data/LDAD/mesonet/netCDF
+          FILES=$(curl -sf --retry 3 "$BASE/" | grep -oE '[0-9]{8}_[0-9]{4}\.gz' | sort -u | tail -2 | sort -r)
+          ARGS=""
+          for f in $FILES; do curl -sf --retry 3 -o "$RUNNER_TEMP/$f" "$BASE/$f" && gunzip -f "$RUNNER_TEMP/$f" && ARGS="$ARGS $RUNNER_TEMP/${f%.gz}"; done
+          [ -n "$ARGS" ] || { echo "::error::No MADIS files could be fetched"; exit 1; }
+          python3 tools/madis-raws.py $ARGS > "$RUNNER_TEMP/raws.json"
+          [ "$(stat -c%s "$RUNNER_TEMP/raws.json")" -gt 20000 ] || { echo "::error::Too few RAWS stations"; exit 1; }
+      - name: Copy to the site
+        run: |
+          if [ -z "$SG_HOST" ] || [ -z "$SG_KEY" ] || [ -z "$SG_USER" ]; then echo "Skipped: no SiteGround secrets."; exit 0; fi
+          t() { printf '%s' "$1" | tr -d '[:space:]'; }
+          SG_HOST="$(t "$SG_HOST")"; P="$(t "$SG_PORT")"; SG_PORT="${P:-18765}"
+          mkdir -p ~/.ssh && chmod 700 ~/.ssh
+          printf '%s\n' "$SG_KEY" > ~/.ssh/sg && chmod 600 ~/.ssh/sg
+          if [ -n "$SG_KEY_PASSPHRASE" ]; then ssh-keygen -p -q -P "$SG_KEY_PASSPHRASE" -N '' -f ~/.ssh/sg; fi
+          for i in 1 2 3; do ssh-keyscan -T 15 -p "$SG_PORT" "$SG_HOST" >> ~/.ssh/known_hosts 2>/dev/null && break; sleep 5; done
+          rsync -tz -e "ssh -i ~/.ssh/sg -p $SG_PORT -o StrictHostKeyChecking=yes" "$RUNNER_TEMP/raws.json" "$SG_USER@$SG_HOST:$SG_DIR/raws.json"
+          rm -f ~/.ssh/sg
+
+      - name: Keep the sealed logs
+        if: always()
+        continue-on-error: true
+        uses: actions/upload-artifact@v4
+        with:
+          name: sealed-logs-${{ github.job }}-${{ github.run_attempt }}
+          path: /tmp/sealed-logs/*.enc
+          retention-days: 7
+          if-no-files-found: ignore
+

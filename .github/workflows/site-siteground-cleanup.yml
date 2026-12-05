@@ -1,0 +1,102 @@
+# MOVED FROM GWCFCRadar (Dec 5, 2026). GitHub Actions minutes are free on public repos; GWCFCRadar's ran out.
+# The site's code is NOT in this repo: the job fetches it from GWCFCRadar when it runs (SITE_REPO_TOKEN, a token that
+# can read it; SITE_PUSH_TOKEN, one that can also write, for jobs that commit back) and the runner is thrown away after.
+# Everything the job's steps print is sealed: encrypted (AES-256) into the run's "sealed-logs" artifact, with only
+# ::error / ::warning / ::notice lines shown. The key is derived from GWCFC_UPLOAD_KEY (unseal-logs.py opens them).
+# Secrets: the same names as in GWCFCRadar, added here (Settings, Secrets and variables, Actions).
+name: "Site: Free space on the SiteGround hosting"
+
+# Run by hand (Actions, this workflow, Run workflow). Logs in with the same SiteGround SSH key the publish uses and
+# deletes the radar pictures the feeds left behind in data/feeds: only pictures with a date in their name (the feeds'
+# own frames), and only those over a day old. The feeds show their last two hours, so nothing on the site uses them.
+# Undated files, the feeds' index.json files and everything outside data/feeds are not touched.
+# It prints the space used before and after. store.php prunes these by itself from now on (DATED_IMG_RE).
+
+# It also runs once by itself whenever this file changes on main (that is how it was first run, Dec 1, 2026).
+on:
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: 'Only count what would go (yes/no)'
+        default: 'no'
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    shell: bash /tmp/sealrun.sh {0}
+
+jobs:
+  cleanup:
+    runs-on: ubuntu-latest
+    env:
+      SG_HOST: ${{ secrets.SG_HOST }}
+      SG_USER: ${{ secrets.SG_USER }}
+      SG_PORT: ${{ secrets.SG_PORT }}
+      SG_KEY: ${{ secrets.SG_KEY }}
+      SG_KEY_PASSPHRASE: ${{ secrets.SG_KEY_PASSPHRASE }}
+      SG_DIR: www/radar.gwcfc.net/public_html
+    steps:
+      - name: Seal the logs
+        shell: bash
+        env:
+          GWCFC_UPLOAD_KEY: ${{ secrets.GWCFC_UPLOAD_KEY }}
+        run: |
+          body=$(printf '%s\n' "$GWCFC_UPLOAD_KEY" | grep -v -- '-----' | tr -d ' \r\n')
+          umask 077; mkdir -p /tmp/sealed-logs
+          if [ -n "$body" ]; then printf '%s' "$body" | sha256sum | cut -d' ' -f1 | tr -d '\n' > /tmp/.sealpass; else : > /tmp/.sealpass; fi
+          cat > /tmp/sealrun.sh <<'SEAL'
+          #!/bin/bash
+          # Runs one step with its output encrypted; only GitHub annotation lines are shown.
+          n=$(date +%s%N); plain="/tmp/sealed-logs/.$n.txt"
+          bash --noprofile --norc -eo pipefail "$1" > "$plain" 2>&1
+          code=$?
+          grep -E '^::(error|warning|notice)' "$plain" || true
+          if [ -s /tmp/.sealpass ]; then
+            openssl enc -aes-256-cbc -pbkdf2 -iter 200000 -pass file:/tmp/.sealpass -in "$plain" -out "/tmp/sealed-logs/$n-$GITHUB_JOB.log.enc"
+          fi
+          rm -f "$plain"
+          echo "Step finished (exit $code). Its output is sealed."
+          exit $code
+          SEAL
+          chmod +x /tmp/sealrun.sh
+      - name: Load the key
+        run: |
+          t() { printf '%s' "$1" | tr -d '[:space:]'; }
+          echo "SG_HOST=$(t "$SG_HOST")" >> "$GITHUB_ENV"
+          echo "SG_USER=$(t "$SG_USER")" >> "$GITHUB_ENV"
+          P="$(t "$SG_PORT")"; echo "SG_PORT=${P:-18765}" >> "$GITHUB_ENV"
+          SG_HOST="$(t "$SG_HOST")"; SG_PORT="${P:-18765}"
+          mkdir -p ~/.ssh && chmod 700 ~/.ssh
+          printf '%s\n' "$SG_KEY" > ~/.ssh/sg && chmod 600 ~/.ssh/sg
+          if [ -n "$SG_KEY_PASSPHRASE" ]; then ssh-keygen -p -q -P "$SG_KEY_PASSPHRASE" -N '' -f ~/.ssh/sg; fi
+          for i in 1 2 3; do ssh-keyscan -T 15 -p "$SG_PORT" "$SG_HOST" >> ~/.ssh/known_hosts 2>/dev/null && break; sleep 5; done
+          grep -q . ~/.ssh/known_hosts || { echo "::error::Could not reach the SSH server."; exit 1; }
+
+      - name: Delete old feed pictures
+        run: |
+          DRY="${{ github.event.inputs.dry_run }}"
+          ssh -i ~/.ssh/sg -p "$SG_PORT" -o StrictHostKeyChecking=yes "$SG_USER@$SG_HOST" "DRY='$DRY' bash -s" <<'REMOTE'
+          cd www/radar.gwcfc.net/public_html || exit 1
+          [ -d data/feeds ] || { echo "no data/feeds"; exit 0; }
+          echo "--- before"; du -sh data/feeds data 2>/dev/null; du -h -d 1 data/feeds 2>/dev/null | sort -h | tail -12
+          # Dated radar frames over a day old: a date of 8 digits then the time, in the file name.
+          LIST() { find data/feeds -type f -mmin +1440 \( -iname '*.gif' -o -iname '*.png' -o -iname '*.jpg' -o -iname '*.jpeg' -o -iname '*.webp' \) -regextype posix-extended -regex '.*/[^/]*[0-9]{8}[-_T]?[0-9]{4,6}[^/]*' ; }
+          N=$(LIST | wc -l); echo "old dated pictures: $N"
+          if [ "$DRY" = "yes" ]; then echo "dry run: nothing deleted"; LIST | head -5; exit 0; fi
+          LIST | xargs -r -d '\n' rm -f
+          find data/feeds -mindepth 2 -type d -empty -delete 2>/dev/null
+          echo "--- after"; du -sh data/feeds data 2>/dev/null; du -h -d 1 data/feeds 2>/dev/null | sort -h | tail -12
+          REMOTE
+
+      - name: Keep the sealed logs
+        if: always()
+        continue-on-error: true
+        uses: actions/upload-artifact@v4
+        with:
+          name: sealed-logs-${{ github.job }}-${{ github.run_attempt }}
+          path: /tmp/sealed-logs/*.enc
+          retention-days: 7
+          if-no-files-found: ignore
+
