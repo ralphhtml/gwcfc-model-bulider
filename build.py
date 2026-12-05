@@ -117,6 +117,15 @@ def _post_one(base, key_path, model, region, run, kind, part, body, tries=6):
             r = requests.post(base + "/models/upload", data=body, headers=headers, timeout=300)
             if r.status_code == 200:
                 return r.json()
+            if "sgcaptcha" in r.text:
+                # SiteGround's bot shield, not the site: it lets the same machine through again after a few minutes,
+                # so wait it out (about 12 minutes in all) instead of failing the whole build. Its page names the
+                # machine's address, so only the kind of refusal is kept for the log.
+                last = f"HTTP {r.status_code} (SiteGround's bot check)"
+                if n < tries - 1:
+                    time.sleep(120)
+                    continue
+                break
             last = f"HTTP {r.status_code} {r.text[:200]}"
             # A body that arrived damaged (the host cut it short) is worth sending again; any other refusal is not.
             if r.status_code in (400, 403, 409, 413) and "does not match its hash" not in r.text:
