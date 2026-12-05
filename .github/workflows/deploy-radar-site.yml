@@ -1,0 +1,400 @@
+name: Publish GWCFCRadar to SiteGround
+
+# The site's deploy, run from this public repo: GitHub Actions minutes are free on public repos, and GWCFCRadar's own
+# deploy (.github/workflows/deploy-siteground.yml there) stopped starting on Dec 5, 2026 when the account's billing
+# failed. Every 10 minutes this checks GWCFCRadar's main branch; when there is a commit not yet published, it does
+# exactly what that deploy does (the steps below are copied from it). Run it by hand to publish at once.
+#
+# The site's code is fetched with a token and is never added to this repo. GitHub hides secret values in the logs.
+#
+# Secrets (this repo: Settings, Secrets and variables, Actions), the same values as in GWCFCRadar:
+#   SG_HOST, SG_USER, SG_PORT, SG_KEY, SG_KEY_PASSPHRASE (only if the key has one)
+#   SITE_REPO_TOKEN    a fine-grained token with Contents: read on ralphhtml/GWCFCRadar
+#                      (SITE_DISPATCH_TOKEN is tried if this one is missing)
+#   optional, as in GWCFCRadar: OPENSKY_CLIENT_ID, OPENSKY_CLIENT_SECRET, MAPILLARY_TOKEN, GOOGLE_MAPS_KEY,
+#                      FIREBASE_SERVICE_ACCOUNT
+#
+# Until SG_HOST, SG_USER and SG_KEY exist this does nothing and says so.
+
+on:
+  schedule:
+    - cron: '*/10 * * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: siteground
+  cancel-in-progress: false
+
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    env:
+      SG_HOST: ${{ secrets.SG_HOST }}
+      SG_USER: ${{ secrets.SG_USER }}
+      SG_PORT: ${{ secrets.SG_PORT }}
+      SG_KEY: ${{ secrets.SG_KEY }}
+      SG_KEY_PASSPHRASE: ${{ secrets.SG_KEY_PASSPHRASE }}
+      # Optional: a free OpenSky Network API client for the Flight Tracker (flights.php). Without it the
+      # whole-world aircraft refresh every 15 minutes; with it, every 90 seconds.
+      OPENSKY_CLIENT_ID: ${{ secrets.OPENSKY_CLIENT_ID }}
+      OPENSKY_CLIENT_SECRET: ${{ secrets.OPENSKY_CLIENT_SECRET }}
+      # Optional: a free Mapillary client token for street view (streetview.php). Without it street view uses
+      # Panoramax only (open, no key, fewer US streets).
+      MAPILLARY_TOKEN: ${{ secrets.MAPILLARY_TOKEN }}
+      # Optional: a Google Maps browser key for Google Street View (streetview.php?gkey=1). Restrict it to the site in
+      # Google Cloud. Without it, street view uses the free photos (Mapillary, Panoramax).
+      GOOGLE_MAPS_KEY: ${{ secrets.GOOGLE_MAPS_KEY }}
+      # Optional: the Firebase service-account key (the whole downloaded JSON file) for visit.php, which turns
+      # returning visitors into accounts in Firestore. Without it visits are still counted on the host only.
+      FIREBASE_SERVICE_ACCOUNT: ${{ secrets.FIREBASE_SERVICE_ACCOUNT }}
+      # Where SiteGround keeps a subdomain's files. Each subdomain has to be
+      # created in Site Tools first (Domain, Subdomains), which makes its folder.
+      SG_DIR: www/radar.gwcfc.net/public_html
+      SG_NWR_DIR: www/nwrchive.gwcfc.net/public_html
+      # gwcfc.net hidden from the public: '1' publishes gwcfc-home-hidden.html
+      # (a plain "not open yet" page, kept out of search engines) in place of
+      # the home page, and tells search engines to stay out. '0' publishes the
+      # real home page and welcomes search engines.
+      #
+      # Open to the public as of 2026-10-31. Put it back to '1' to close it
+      # again: that is the only change needed, and it takes effect on the
+      # next publish.
+      GWCFC_HOME_HIDDEN: '0'
+    steps:
+      - name: Check the key is set up
+        id: gate
+        run: |
+          if [ -z "$SG_HOST" ] || [ -z "$SG_KEY" ] || [ -z "$SG_USER" ]; then
+            echo "Skipped: add the SG_HOST, SG_USER and SG_KEY secrets to publish to radar.gwcfc.net."
+            echo "go=no" >> "$GITHUB_OUTPUT"
+          else
+            echo "go=yes" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Load the key
+        if: steps.gate.outputs.go == 'yes'
+        run: |
+          # Values pasted into the secrets box often carry a stray newline or
+          # space, which turns the host into an address that does not exist.
+          # Trimmed here, and handed to the later steps.
+          t() { printf '%s' "$1" | tr -d '[:space:]'; }
+          echo "SG_HOST=$(t "$SG_HOST")" >> "$GITHUB_ENV"
+          echo "SG_USER=$(t "$SG_USER")" >> "$GITHUB_ENV"
+          P="$(t "$SG_PORT")"; echo "SG_PORT=${P:-18765}" >> "$GITHUB_ENV"
+          SG_HOST="$(t "$SG_HOST")"; SG_PORT="${P:-18765}"
+          mkdir -p ~/.ssh && chmod 700 ~/.ssh
+          printf '%s\n' "$SG_KEY" > ~/.ssh/sg && chmod 600 ~/.ssh/sg
+          # A key made with a password gets it removed here, on this
+          # throwaway machine only, so ssh can use it without asking.
+          if [ -n "$SG_KEY_PASSPHRASE" ]; then
+            ssh-keygen -p -q -P "$SG_KEY_PASSPHRASE" -N '' -f ~/.ssh/sg
+          fi
+          # Learn the server's own fingerprint. A failure here means the host
+          # or port is wrong (or SiteGround is refusing the connection), so it
+          # says that in plain words instead of failing silently.
+          for i in 1 2 3; do
+            ssh-keyscan -T 15 -p "$SG_PORT" "$SG_HOST" >> ~/.ssh/known_hosts 2>/dev/null && break
+            sleep 5
+          done
+          if ! grep -q . ~/.ssh/known_hosts; then
+            echo "::error::Could not reach the SSH server. Check SG_HOST and SG_PORT (Site Tools, Devs, SSH Keys Manager, the key's SSH Credentials)."
+            exit 1
+          fi
+
+      - name: Anything new on GWCFCRadar?
+        id: change
+        if: steps.gate.outputs.go == 'yes'
+        env:
+          TOKEN: ${{ secrets.SITE_REPO_TOKEN || secrets.SITE_DISPATCH_TOKEN }}
+        run: |
+          # The newest commit on GWCFCRadar's main, compared with the one last published (kept on the host). Nothing
+          # new: the rest is skipped, so this check costs a few seconds. Started by hand: always publishes.
+          if [ -z "$TOKEN" ]; then echo "::error::Add the SITE_REPO_TOKEN secret (a token that can read ralphhtml/GWCFCRadar)."; exit 1; fi
+          SHA=$(git ls-remote "https://x-access-token:$TOKEN@github.com/ralphhtml/GWCFCRadar.git" refs/heads/main | cut -f1)
+          if [ -z "$SHA" ]; then echo "::error::SITE_REPO_TOKEN cannot read ralphhtml/GWCFCRadar (it needs Contents: read on that repo)."; exit 1; fi
+          LIVE=$(ssh -i ~/.ssh/sg -p "${SG_PORT:-18765}" -o StrictHostKeyChecking=yes "$SG_USER@$SG_HOST" \
+            "cat \"$(dirname "$SG_DIR")/gwcfc-private/deployed-sha.txt\" 2>/dev/null" || true)
+          echo "SITE_SHA=$SHA" >> "$GITHUB_ENV"
+          if [ "$SHA" = "$LIVE" ] && [ "$GITHUB_EVENT_NAME" != "workflow_dispatch" ]; then
+            echo "Already published: $SHA"; echo "DEPLOY=no" >> "$GITHUB_ENV"
+          else
+            echo "New on GWCFCRadar: $SHA (published: ${LIVE:-unknown})"; echo "DEPLOY=yes" >> "$GITHUB_ENV"
+          fi
+
+      - uses: actions/checkout@v4
+        if: steps.gate.outputs.go == 'yes' && env.DEPLOY == 'yes'
+        with:
+          repository: ralphhtml/GWCFCRadar
+          ref: ${{ env.SITE_SHA }}
+          token: ${{ secrets.SITE_REPO_TOKEN || secrets.SITE_DISPATCH_TOKEN }}
+
+      - name: Shrink the page for download
+        if: steps.gate.outputs.go == 'yes' && env.DEPLOY == 'yes'
+        run: |
+          # The repo keeps index.html with every comment, for reading. What
+          # visitors download is a copy with the comments and spare spaces
+          # taken out of its scripts and styles (about a third smaller, and
+          # quicker to start). Nothing is renamed or rewritten. Before it is
+          # used, both copies are opened in a real browser: the shrunk one is
+          # only published if it throws no more errors than the original, so
+          # a bad shrink can never reach the site.
+          set +e
+          mkdir -p "$RUNNER_TEMP/min" && cd "$RUNNER_TEMP/min"
+          npm init -y >/dev/null && npm i --no-audit --no-fund esbuild@0.24 playwright@1.48 beasties@0.2.0 >/dev/null 2>&1 \
+            && npx playwright install --with-deps chromium >/dev/null 2>&1
+          if [ $? -ne 0 ]; then echo "Could not install the tools: publishing the page as written."; exit 0; fi
+          cp "$GITHUB_WORKSPACE/tools/build-page.mjs" "$GITHUB_WORKSPACE/tools/smoke-page.mjs" "$GITHUB_WORKSPACE/tools/critical-css.mjs" .
+          # The body's scripts become deferred files (assets/app.N.HASH.js) and the head's styles files at the root
+          # (app.N.HASH.css), so the browser streams and compiles the code off the main thread and caches both for a
+          # year; see tools/build-page.mjs. Leftovers from an earlier build are cleared first so only this build's go up.
+          rm -f "$GITHUB_WORKSPACE"/assets/app.*.js "$GITHUB_WORKSPACE"/app.*.css
+          node build-page.mjs "$GITHUB_WORKSPACE/index.html" "$GITHUB_WORKSPACE/index.min.html" || { echo "Build failed: publishing the page as written."; rm -f "$GITHUB_WORKSPACE/index.min.html" "$GITHUB_WORKSPACE"/assets/app.*.js "$GITHUB_WORKSPACE"/app.*.css; exit 0; }
+          # The first-screen styles inlined and the full style file loaded without blocking the first paint (see
+          # tools/critical-css.mjs). If it fails, the built page is used as it is.
+          node critical-css.mjs "$GITHUB_WORKSPACE/index.min.html" "$GITHUB_WORKSPACE/index.crit.html" \
+            && mv "$GITHUB_WORKSPACE/index.crit.html" "$GITHUB_WORKSPACE/index.min.html" \
+            || { echo "Critical styles skipped."; rm -f "$GITHUB_WORKSPACE/index.crit.html"; }
+          A=$(node smoke-page.mjs "$GITHUB_WORKSPACE/index.html" | tail -1)
+          B=$(node smoke-page.mjs "$GITHUB_WORKSPACE/index.min.html" | tail -1)
+          echo "errors: original $A, shrunk $B"
+          if [ -n "$A" ] && [ -n "$B" ] && [ "$B" -le "$A" ] 2>/dev/null; then
+            mv "$GITHUB_WORKSPACE/index.min.html" "$GITHUB_WORKSPACE/index.html"
+            echo "Publishing the shrunk page."
+          else
+            rm -f "$GITHUB_WORKSPACE/index.min.html" "$GITHUB_WORKSPACE"/assets/app.*.js "$GITHUB_WORKSPACE"/app.*.css
+            echo "::warning::The built page did worse in the browser check, so the page is published as written."
+          fi
+          exit 0
+
+      - name: Keep the live build's files one publish longer
+        if: steps.gate.outputs.go == 'yes' && env.DEPLOY == 'yes'
+        run: |
+          # A page already open, or held by a browser's offline copy, names the code files of the build it came from.
+          # The copy below deletes whatever is not in this build, so those files are fetched from the live site first
+          # and sent up again: a page from the previous build keeps working until it is next opened fresh.
+          for f in $(curl -sS -m 30 https://radar.gwcfc.net/ | grep -o 'assets/app\.[0-9]*\.[0-9a-f]*\.js\|app\.[0-9]*\.[0-9a-f]*\.css' | sort -u); do
+            [ -f "$f" ] || curl -sS -m 60 -o "$f" "https://radar.gwcfc.net/$f" || rm -f "$f"
+          done
+          ls assets/app.*.js app.*.css 2>/dev/null | wc -l
+
+      - name: Copy the site
+        if: steps.gate.outputs.go == 'yes' && env.DEPLOY == 'yes'
+        run: |
+          # Room first (Nov 25, 2026: the host's disk quota ran out halfway through three publishes, so the page went up
+          # naming code files that never arrived and the site could not start). Old builds' code files older than a
+          # day go before the upload; the files the live page names were fetched into this build above, so they are
+          # sent again. What is using the space is printed, so a full disk is seen in the log.
+          ssh -i ~/.ssh/sg -p "${SG_PORT:-18765}" -o StrictHostKeyChecking=yes "$SG_USER@$SG_HOST" \
+            "cd $SG_DIR && curl -s -m 120 https://radar.gwcfc.net/store.php?tidy=1; echo; find . -maxdepth 1 -name 'app.*.css' -mtime +1 -delete; find assets -maxdepth 1 -name 'app.*.js' -mtime +1 -delete; du -sh assets 2>/dev/null; true"
+          # Model runs already on Hugging Face (the builders send them there now, Nov 26, 2026) are taken off the
+          # host's store: the same files are kept there, and the host's quota was full (a publish could not write the
+          # page's code file, so the site came up black).
+          DUP=$(curl -sL -m 60 https://huggingface.co/datasets/gwcfc/gwcfc-models/resolve/main/models/list.json \
+            | python3 -c "import json,sys,re
+          d=json.load(sys.stdin).get('models') or {}
+          print(' '.join('data/models/%s/%s' % (m, r) for m, v in d.items() for r in (v.get('regions') or {}) if re.match(r'^[A-Za-z0-9_-]+$', m + r)))" 2>/dev/null || true)
+          if [ -n "$DUP" ]; then
+            ssh -i ~/.ssh/sg -p "${SG_PORT:-18765}" -o StrictHostKeyChecking=yes "$SG_USER@$SG_HOST" \
+              "cd $SG_DIR && for d in $DUP; do [ -d \"\$d\" ] && rm -rf \"\$d\" && echo \"removed \$d (on Hugging Face)\"; done; true"
+          fi
+          # The new build's code and style files go up before the page that names them, so a failed upload never
+          # leaves a page naming files that are not there.
+          rsync -rtz -e "ssh -i ~/.ssh/sg -p ${SG_PORT:-18765} -o StrictHostKeyChecking=yes" \
+            --include='assets/' --include='assets/app.*.js' --include='app.*.css' --exclude='*' \
+            ./ "$SG_USER@$SG_HOST:$SG_DIR/"
+          # Only what a browser needs. Everything for the parsing server,
+          # the Discord services, the tests and the rules stays off the web
+          # host, and so does anything that could hold a secret. The one
+          # exception is pi/oracle-setup.sh: it holds nothing secret, and a new
+          # server fetches it from here with one line (see pi/ORACLE.md).
+          rsync -rtvz --delete-after \
+            --exclude='.git' --exclude='.github' --exclude='.claude' \
+            --exclude='.env*' --exclude='.gitignore' \
+            --include='data/' --include='data/.htaccess' --exclude='data/**' \
+            --include='pi/' --include='pi/oracle-setup.sh' --exclude='pi/**' \
+            --exclude='tools/' --exclude='services/' \
+            --exclude='firebase/' --exclude='node_modules/' \
+            --exclude='*.md' --exclude='OVERVIEW.txt' --exclude='_hidden' --exclude='index (3).html' --exclude='gwcfc-home-hidden.html' \
+            --exclude='ipradio/' \
+            --exclude='.well-known/' --exclude='cgi-bin/' \
+            --filter='P /raws.json' --filter='P /indices.json' --filter='P /indices-long.json' --filter='P /diagnostics.json' --filter='P /sitemodels/' --filter='P /astrowx/' --filter='P /app.*.css' --filter='P /assets/app.*.js' \
+            -e "ssh -i ~/.ssh/sg -p ${SG_PORT:-18765} -o StrictHostKeyChecking=yes" \
+            ./ "$SG_USER@$SG_HOST:$SG_DIR/"
+          # Older builds' code and style files are protected from --delete-after above and kept for a month, then
+          # cleared here. One publish was not enough: a phone holding a copy of the page from several publishes back
+          # opened it bare (no styles, no code, looking signed out) because the files it names were gone. A week was
+          # not enough either (an installed app not opened for a while, same bare page), so a month.
+          ssh -i ~/.ssh/sg -p "${SG_PORT:-18765}" -o StrictHostKeyChecking=yes "$SG_USER@$SG_HOST" \
+            "cd $SG_DIR && find . -maxdepth 1 -name 'app.*.css' -mtime +1 -delete; find assets -maxdepth 1 -name 'app.*.js' -mtime +1 -delete; true"
+
+      - name: Preview of the AstroWX branch at radar.gwcfc.net/astrowx/
+        if: steps.gate.outputs.go == 'yes' && env.DEPLOY == 'yes'
+        continue-on-error: true
+        run: |
+          # The AstroWX branch (not merged until Dec 1) as a working copy of the site, to try it on the real site
+          # before it goes live. Its page is put in /astrowx/ with <base href="/">, so everything it asks for (data,
+          # PHP, code files) comes from the main site; files only that branch has are added beside the main ones and
+          # nothing of the main site is replaced. Search engines are told to stay out.
+          git fetch -q --depth 1 origin AstroWX || { echo "No AstroWX branch."; exit 0; }
+          AX="$RUNNER_TEMP/ax"; rm -rf "$AX"; mkdir -p "$AX"
+          git archive FETCH_HEAD index.html assets | tar -x -C "$AX"
+          sed -i '0,/<head[^>]*>/s//&<base href="\/"><meta name="robots" content="noindex">/' "$AX/index.html"
+          SSH="ssh -i ~/.ssh/sg -p ${SG_PORT:-18765} -o StrictHostKeyChecking=yes"
+          $SSH "$SG_USER@$SG_HOST" "mkdir -p $SG_DIR/astrowx && ln -sfn ../assets $SG_DIR/astrowx/assets"   # workers ignore <base>: assets/ found from /astrowx/ too
+          rsync -rtz --ignore-existing -e "$SSH" "$AX/assets/" "$SG_USER@$SG_HOST:$SG_DIR/assets/"
+          rsync -tz -e "$SSH" "$AX/index.html" "$SG_USER@$SG_HOST:$SG_DIR/astrowx/index.html"
+          # Open to everyone (the password added on Nov 26, 2026 was taken off the same day at Ralph's request): the
+          # login files it used are removed from the host.
+          UP=$($SSH "$SG_USER@$SG_HOST" "cd \"\$(dirname $SG_DIR)\" && pwd")
+          $SSH "$SG_USER@$SG_HOST" "rm -f $SG_DIR/astrowx/.htaccess \"$UP/astrowx.htpasswd\""
+          echo "AstroWX preview: https://radar.gwcfc.net/astrowx/"
+
+      - name: OpenSky account for the Flight Tracker
+        if: steps.gate.outputs.go == 'yes' && env.DEPLOY == 'yes' && env.OPENSKY_CLIENT_ID != '' && env.OPENSKY_CLIENT_SECRET != ''
+        run: |
+          # Written one folder ABOVE the web folder, so no browser can ever fetch it; flights.php reads it from there.
+          python3 -c "import json,os; print(json.dumps({'client_id': os.environ['OPENSKY_CLIENT_ID'], 'client_secret': os.environ['OPENSKY_CLIENT_SECRET']}))" > "$RUNNER_TEMP/opensky.json"
+          rsync -tz -e "ssh -i ~/.ssh/sg -p ${SG_PORT:-18765} -o StrictHostKeyChecking=yes" "$RUNNER_TEMP/opensky.json" "$SG_USER@$SG_HOST:$(dirname "$SG_DIR")/opensky.json"
+          rm -f "$RUNNER_TEMP/opensky.json"
+
+      - name: Mapillary token for street view
+        if: steps.gate.outputs.go == 'yes' && env.DEPLOY == 'yes' && env.MAPILLARY_TOKEN != ''
+        run: |
+          # Written one folder ABOVE the web folder, like opensky.json, so no browser can fetch it; streetview.php reads it.
+          python3 -c "import json,os; print(json.dumps({'token': os.environ['MAPILLARY_TOKEN']}))" > "$RUNNER_TEMP/mapillary.json"
+          rsync -tz -e "ssh -i ~/.ssh/sg -p ${SG_PORT:-18765} -o StrictHostKeyChecking=yes" "$RUNNER_TEMP/mapillary.json" "$SG_USER@$SG_HOST:$(dirname "$SG_DIR")/mapillary.json"
+          rm -f "$RUNNER_TEMP/mapillary.json"
+
+      - name: Google Maps key for street view
+        if: steps.gate.outputs.go == 'yes' && env.DEPLOY == 'yes' && env.GOOGLE_MAPS_KEY != ''
+        run: |
+          # Written one folder ABOVE the web folder, like opensky.json; streetview.php hands it to the page.
+          python3 -c "import json,os; print(json.dumps({'key': os.environ['GOOGLE_MAPS_KEY']}))" > "$RUNNER_TEMP/google.json"
+          rsync -tz -e "ssh -i ~/.ssh/sg -p ${SG_PORT:-18765} -o StrictHostKeyChecking=yes" "$RUNNER_TEMP/google.json" "$SG_USER@$SG_HOST:$(dirname "$SG_DIR")/google.json"
+          rm -f "$RUNNER_TEMP/google.json"
+
+      - name: Firebase key for returning-visitor accounts
+        if: steps.gate.outputs.go == 'yes' && env.DEPLOY == 'yes' && env.FIREBASE_SERVICE_ACCOUNT != ''
+        run: |
+          # Written to the private folder above the web folder, so no browser can fetch it; visit.php reads it.
+          # Checked first, so a half-pasted secret fails here instead of silently on the live site.
+          python3 -c "import json,os; d=json.loads(os.environ['FIREBASE_SERVICE_ACCOUNT']); assert d.get('client_email') and d.get('private_key') and d.get('project_id'), 'not a service-account key'; print(json.dumps(d))" > "$RUNNER_TEMP/firebase-sa.json"
+          SSH="ssh -i ~/.ssh/sg -p ${SG_PORT:-18765} -o StrictHostKeyChecking=yes"
+          $SSH "$SG_USER@$SG_HOST" "mkdir -p \"$(dirname "$SG_DIR")/gwcfc-private\" && chmod 700 \"$(dirname "$SG_DIR")/gwcfc-private\""
+          rsync -tz --chmod=F600 -e "$SSH" "$RUNNER_TEMP/firebase-sa.json" "$SG_USER@$SG_HOST:$(dirname "$SG_DIR")/gwcfc-private/firebase-sa.json"
+          rm -f "$RUNNER_TEMP/firebase-sa.json"
+
+      - name: Hide NWRchive
+        if: steps.gate.outputs.go == 'yes' && env.DEPLOY == 'yes'
+        run: |
+          # NWRchive is hidden (Nov 14, 2026). Its address answers with a plain "not available" page that search
+          # engines are told not to list, and the archive page itself is no longer published anywhere (it is kept in
+          # the repo under _hidden/, which GitHub Pages leaves out). The recorder on the server is not touched.
+          # To bring it back: copy _hidden/nwrchive.html to index.html here again, as this step used to.
+          mkdir -p "$RUNNER_TEMP/nwr"
+          printf '%s\n' '<!doctype html>' '<html lang="en"><head><meta charset="utf-8">' \
+            '<meta name="viewport" content="width=device-width,initial-scale=1"><meta name="robots" content="noindex,nofollow">' \
+            '<title>Not available</title>' \
+            '<style>body{margin:0;min-height:100vh;display:grid;place-items:center;background:#111;color:#ddd;font:16px system-ui,sans-serif}</style>' \
+            '</head><body><p>This page is not available.</p></body></html>' > "$RUNNER_TEMP/nwr/index.html"
+          printf '%s\n' 'User-agent: *' 'Disallow: /' > "$RUNNER_TEMP/nwr/robots.txt"
+          cp .htaccess "$RUNNER_TEMP/nwr/.htaccess"
+          printf '\n%s\n' '<IfModule mod_headers.c>' '  Header set X-Robots-Tag "noindex, nofollow"' '</IfModule>' >> "$RUNNER_TEMP/nwr/.htaccess"
+          rsync -rtvz \
+            -e "ssh -i ~/.ssh/sg -p ${SG_PORT:-18765} -o StrictHostKeyChecking=yes" \
+            "$RUNNER_TEMP/nwr/" "$SG_USER@$SG_HOST:$SG_NWR_DIR/"
+
+      - name: Copy IP Radio
+        if: steps.gate.outputs.go == 'yes' && env.DEPLOY == 'yes'
+        run: |
+          # GWCFC IP Radio (the ipradio folder): its own address, radio.gwcfc.net, once that subdomain
+          # exists in SiteGround (Site Tools > Domain > Subdomains, which makes its folder), and
+          # gwcfc.net/ip/ always, so the station is reachable before the subdomain is made too.
+          # Nothing is deleted on the far side: songs uploaded there by hand stay.
+          SSH="ssh -i $HOME/.ssh/sg -p ${SG_PORT:-18765} -o StrictHostKeyChecking=yes"
+          RADIO_DIR=www/radio.gwcfc.net/public_html
+          if $SSH "$SG_USER@$SG_HOST" "test -d $RADIO_DIR"; then
+            rsync -rtvz -e "$SSH" ipradio/ "$SG_USER@$SG_HOST:$RADIO_DIR/"
+            echo "RADIO_SUB=1" >> "$GITHUB_ENV"
+          else
+            echo "radio.gwcfc.net has no folder yet: make the subdomain in SiteGround (Site Tools > Domain > Subdomains > radio)."
+          fi
+          $SSH "$SG_USER@$SG_HOST" "mkdir -p www/gwcfc.net/public_html/ip"
+          rsync -rtvz -e "$SSH" ipradio/ "$SG_USER@$SG_HOST:www/gwcfc.net/public_html/ip/"
+
+      - name: Copy the gwcfc.net home page
+        if: steps.gate.outputs.go == 'yes' && env.DEPLOY == 'yes'
+        run: |
+          # The centre's home page lives in the repo as "index (3).html" and
+          # is published as gwcfc.net's index.html. Before it replaces the
+          # live one, whatever is there now is copied into .gwcfc-backups/
+          # (only when it differs), so an edit made in the File Manager is
+          # never lost: it can be copied back from that folder.
+          HOME_DIR=www/gwcfc.net/public_html
+          HOME_SRC="index (3).html"
+          if [ "$GWCFC_HOME_HIDDEN" = "1" ]; then HOME_SRC="gwcfc-home-hidden.html"; echo "gwcfc.net is hidden: publishing the placeholder"; fi
+          # The IP Radio button goes to radio.gwcfc.net once that subdomain exists (see Copy IP Radio);
+          # until then to the copy at gwcfc.net/ip/, so it never leads nowhere.
+          if [ "$RADIO_SUB" != "1" ] && [ "$HOME_SRC" = "index (3).html" ]; then
+            sed 's#href="https://radio.gwcfc.net/"#href="https://gwcfc.net/ip/"#' "$HOME_SRC" > "$RUNNER_TEMP/home.html"
+            HOME_SRC="$RUNNER_TEMP/home.html"
+          fi
+          SUM=$(md5sum "$HOME_SRC" | cut -d' ' -f1)
+          SSH="ssh -i $HOME/.ssh/sg -p $SG_PORT -o StrictHostKeyChecking=yes"
+          $SSH "$SG_USER@$SG_HOST" "cd $HOME_DIR && mkdir -p .gwcfc-backups && if [ -f index.html ] && [ \"\$(md5sum index.html | cut -d' ' -f1)\" != $SUM ]; then cp -p index.html .gwcfc-backups/index-\$(date -u +%Y%m%d-%H%M%S).html && echo 'backed up the live home page'; fi"
+          rsync -tvz -e "$SSH" "$HOME_SRC" "$SG_USER@$SG_HOST:$HOME_DIR/index.html"
+          # Search engines: kept out while hidden, welcome otherwise.
+          if [ "$GWCFC_HOME_HIDDEN" = "1" ]; then printf 'User-agent: *\nDisallow: /\n' > "$RUNNER_TEMP/robots.txt";
+          else printf 'User-agent: *\nAllow: /\n' > "$RUNNER_TEMP/robots.txt"; fi
+          rsync -tvz -e "$SSH" "$RUNNER_TEMP/robots.txt" "$SG_USER@$SG_HOST:$HOME_DIR/robots.txt"
+          # gwcfc.net/links: the one-page list of every channel (Discord,
+          # YouTube, X, TikTok, Instagram, Twitch, the radar). Published
+          # whether or not the home page is hidden, since it is what the
+          # social profiles point at.
+          mkdir -p "$RUNNER_TEMP/links"
+          cp gwcfc-links.html "$RUNNER_TEMP/links/index.html"
+          # SiteGround's own page cache kept serving the previous version of
+          # this page for hours after a publish (x-proxy-cache: HIT on the old
+          # file). no-cache tells it, and every browser, to ask again each
+          # time; the page is small, so that costs nothing.
+          printf '%s\n' '<IfModule mod_headers.c>' '  Header set Cache-Control "no-cache, no-store, must-revalidate, max-age=0"' '  Header set Pragma "no-cache"' '  Header set Expires "0"' '</IfModule>' > "$RUNNER_TEMP/links/.htaccess"
+          rsync -rtvz -e "$SSH" "$RUNNER_TEMP/links/" "$SG_USER@$SG_HOST:$HOME_DIR/links/"
+          # While hidden, gwcfc.net/radar and gwcfc.net/nwrchive are taken down
+          # too: only the redirect page this step put there is removed, and the
+          # folder only if nothing else is in it.
+          if [ "$GWCFC_HOME_HIDDEN" = "1" ]; then
+            $SSH "$SG_USER@$SG_HOST" "cd $HOME_DIR && for d in radar nwrchive; do if [ -f \$d/index.html ] && grep -q 'Continue to https://' \$d/index.html; then rm -f \$d/index.html && rmdir \$d 2>/dev/null; echo \"removed gwcfc.net/\$d\"; fi; done"
+            exit 0
+          fi
+          # gwcfc.net/radar and gwcfc.net/nwrchive: a tiny page in each that
+          # sends the visitor on to the real address, keeping anything after
+          # it (?product=vel, #...), so an old or typed link still works.
+          # gwcfc.net/nwrchive is gone with NWRchive itself (hidden Nov 14, 2026): its redirect page is removed.
+          $SSH "$SG_USER@$SG_HOST" "cd $HOME_DIR && if [ -f nwrchive/index.html ] && grep -q 'Continue to https://' nwrchive/index.html; then rm -f nwrchive/index.html && rmdir nwrchive 2>/dev/null; fi; true"
+          for pair in "radar:https://radar.gwcfc.net/"; do
+            name="${pair%%:*}"; dest="${pair#*:}"
+            mkdir -p "$RUNNER_TEMP/gw/$name"
+            printf '%s\n' '<!doctype html>' '<html lang="en"><head><meta charset="utf-8">' \
+              "<title>GWCFC</title><meta http-equiv=\"refresh\" content=\"0;url=$dest\">" \
+              "<link rel=\"canonical\" href=\"$dest\">" \
+              "<script>location.replace('$dest' + location.search + location.hash);</script>" \
+              "</head><body><a href=\"$dest\">Continue to $dest</a></body></html>" \
+              > "$RUNNER_TEMP/gw/$name/index.html"
+          done
+          rsync -rtvz -e "$SSH" "$RUNNER_TEMP/gw/" "$SG_USER@$SG_HOST:$HOME_DIR/"
+
+      - name: Remember what was published
+        if: steps.gate.outputs.go == 'yes' && env.DEPLOY == 'yes' && success()
+        run: |
+          # The commit just published, kept in the private folder on the host, so the next check knows it is done.
+          ssh -i ~/.ssh/sg -p "${SG_PORT:-18765}" -o StrictHostKeyChecking=yes "$SG_USER@$SG_HOST" \
+            "mkdir -p \"$(dirname "$SG_DIR")/gwcfc-private\" && echo $SITE_SHA > \"$(dirname "$SG_DIR")/gwcfc-private/deployed-sha.txt\""
+          echo "Published GWCFCRadar $SITE_SHA"
+
+      - name: Forget the key
+        if: always()
+        run: rm -f ~/.ssh/sg
