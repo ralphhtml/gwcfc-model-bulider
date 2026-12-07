@@ -111,5 +111,27 @@ def main():
     return 1
 
 
+def squash(dry):
+    """Squash each dataset's history to one commit (Dec 7, 2026). Removed runs stay in a dataset's history, and
+    Hugging Face counts that history against the account's storage: 6.9 TB, after which every upload failed with
+    403 "exceeded your public storage space". The newest runs are kept; only the old history goes."""
+    from huggingface_hub.utils import HfHubHTTPError
+    api = hf_store._api()
+    for repo in [hf_store.REPO] + [x for x in hf_store.DATA_REPOS if x != hf_store.REPO]:
+        if dry:
+            print(f"squash {repo}: would squash its history", flush=True)
+            continue
+        for attempt in range(6):
+            try:
+                api.super_squash_history(repo_id=repo, repo_type="dataset", commit_message="Squash history: old runs freed")
+                print(f"squash {repo}: done", flush=True)
+                break
+            except HfHubHTTPError as e:
+                print(f"squash {repo}: {getattr(getattr(e, 'response', None), 'status_code', '?')}, trying again", flush=True)
+                time.sleep(min(120, 10 * 2 ** attempt))
+
+
 if __name__ == "__main__":
-    sys.exit(main())
+    rc = main()
+    squash("--dry-run" in sys.argv)
+    sys.exit(rc)
