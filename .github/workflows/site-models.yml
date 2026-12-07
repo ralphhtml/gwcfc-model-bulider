@@ -100,7 +100,7 @@ jobs:
         run: |
           if [ -z "$SG_HOST" ] || [ -z "$SG_KEY" ] || [ -z "$SG_USER" ]; then echo "Skipped: no SiteGround secrets."; exit 0; fi
           t() { printf '%s' "$1" | tr -d '[:space:]'; }
-          SG_HOST="$(t "$SG_HOST")"; P="$(t "$SG_PORT")"; SG_PORT="${P:-18765}"
+          SG_HOST="$(t "$SG_HOST")"; SG_USER="$(t "$SG_USER")"; P="$(t "$SG_PORT")"; SG_PORT="${P:-18765}"
           mkdir -p ~/.ssh && chmod 700 ~/.ssh
           printf '%s\n' "$SG_KEY" > ~/.ssh/sg && chmod 600 ~/.ssh/sg
           if [ -n "$SG_KEY_PASSPHRASE" ]; then ssh-keygen -p -q -P "$SG_KEY_PASSPHRASE" -N '' -f ~/.ssh/sg; fi
