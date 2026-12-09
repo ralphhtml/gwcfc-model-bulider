@@ -54,6 +54,9 @@ JOBS = {
     # Where every MRRL radar is (mrrl/sites.json). The read-ahead of the Australian radars is the server's own cache,
     # so it is not waited for here.
     "mrrl":        ("mrrl", "mrrl.py", [], False),
+    # Fronts, highs and lows for the world outside WPC's analysis, from the GFS analysis (once a run: it skips by
+    # itself when the store's latest.json, fetched first, names the newest run).
+    "fronts":      ("fronts", "fronts_pipeline.py", [], True),
 }
 ENV = {
     "mrrl": {"GWCFC_MRRL_WARM_WAIT_S": "0"},
@@ -66,7 +69,7 @@ FRESH = {"cities": ("index.json", 7)}
 GROUPS = {
     "quick": [("glm", 120), ("tropx", 600), ("stormsat", 600), ("recon", 600), ("feeds", 600)],
     "slow":  [("wafflehouse", 0), ("spaghetti", 0), ("satwinds", 0), ("wind", 0), ("ace", 0), ("nhccones", 0),
-              ("stormtracks", 0)],
+              ("stormtracks", 0), ("fronts", 0)],
     "daily": [("tornadoes", 0), ("hurritrack", 0), ("climo", 0), ("mrrl", 0), ("cities", 0), ("sst", 0)],
 }
 OK_NAME = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.\-]{0,120}\.(png|json|webp|npz|csv|geojson|gif|u8\.gz|bin\.gz)$")   # gif, u8.gz: the feeds radars; bin.gz: the mrrl volumes
