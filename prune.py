@@ -83,7 +83,7 @@ def main():
     # The list, from what is stored.
     for attempt in range(10):
         head = api.repo_info(hf_store.REPO, repo_type="dataset").sha
-        idx = hf_store.read_list(head)
+        idx = hf_store.read_list(head, strict=True)
         idx.setdefault("models", {})
         added = 0
         for (m, r), (run, repo) in sorted(newest.items()):
