@@ -71,7 +71,7 @@ def _api(repo=None):
     return api
 
 
-def read_list(rev=None):
+def read_list(rev=None, strict=False):
     """The list as it is now (or at commit `rev`), or an empty one.
 
     Read at the commit about to be built on (Dec 4, 2026): the main branch is served through a cache that can hand
@@ -84,9 +84,17 @@ def read_list(rev=None):
         r = requests.get(url, params={"t": int(time.time())}, timeout=60,
                          headers={"User-Agent": "gwcfc-model-builder"})
         if r.status_code == 200:
-            return r.json()
+            j = r.json()
+            if isinstance(j, dict) and isinstance(j.get("models"), dict):
+                return j
     except Exception:                                   # noqa: BLE001
-        pass
+        if strict:
+            raise
+    # strict (every caller that writes the list back, Dec 9, 2026): a list that could not be read is never taken as
+    # empty. A build at 14:31 UTC got nothing back for one read, wrote its one model over the list as if it were the
+    # whole of it, and 104 models dropped off the site at once (the status panel's "never built: hrrr/conus...").
+    if strict:
+        raise RuntimeError("the model list could not be read")
     return {"models": {}}
 
 
@@ -191,7 +199,7 @@ def send_run(run_dir, model, region, run, log=print):
     # 2. The list (in REPO), naming the dataset; this model and region's runs still in REPO go in the same commit.
     for attempt in range(12):
         head = api.repo_info(REPO, repo_type="dataset").sha
-        idx = read_list(head)
+        idx = read_list(head, strict=True)
         _entry(idx, model, region, run, man, repo=repo)
         ops = [CommitOperationAdd(path_in_repo="models/list.json", path_or_fileobj=json.dumps(idx, separators=(",", ":")).encode())]
         if repo != REPO:
