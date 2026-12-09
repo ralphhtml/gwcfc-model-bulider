@@ -62,11 +62,24 @@ def fetch(base, rel):
         return None
 
 
+def store_rel(rel):
+    """The name a file has in the site's store: the host refuses any address ending in latest.json, so the store
+    keeps each one as list.json beside it."""
+    return rel[:-len("latest.json")] + "list.json" if rel.endswith("latest.json") else rel
+
+
+def fetch_newest(base, rel):
+    """A file from the site's store, where every builder upload lands now, or from the server when the store does
+    not have it yet. (The server's own copies of these jobs are switched off, so its files stop changing.)"""
+    body = fetch(B.STORE, store_rel(rel)) if B.STORE else None
+    return body if body is not None else (fetch(base, rel) if base else None)
+
+
 def seed(base, tree, root, rels):
-    """The server's index files, put where the jobs will read them. Returns {relative path: sha} of what was put."""
+    """The index files, put where the jobs will read them. Returns {relative path: sha} of what was put."""
     got = {}
     for rel in rels:
-        body = fetch(base, f"{tree}/{rel}") if base else None
+        body = fetch_newest(base, f"{tree}/{rel}")
         if body is None:
             continue
         try:
@@ -148,6 +161,32 @@ def run_cyclone(base, root, seeded):
         lp.main([])
     except Exception as e:                              # noqa: BLE001
         log(f"lows: {e.__class__.__name__}: {str(e)[:200]}")
+
+    # The a-decks (ATCF text, one file per active storm) from the newest tracks of each model. A run skipped above
+    # because the store already has it has no track file here, so that file is fetched first.
+    try:
+        import adeck_export as ad
+        for model, cfg in ad.MODELS.items():
+            idx = have(cfg["latest"])
+            rel = idx.get("path") or idx.get("tracks")
+            if not rel:
+                continue
+            # The same rule as ad.load_tracks: only the ECMWF ensemble names its tracks from its own folder.
+            want = os.path.join(os.path.dirname(cfg["latest"]), rel) if model == "ecmwf-ens" else rel
+            want = os.path.normpath(want).replace(os.sep, "/")
+            if want.startswith(".."):
+                continue
+            path = os.path.join(root, want)
+            if not os.path.exists(path):
+                body = fetch_newest(base, f"enscenters/{want}")
+                if body:
+                    os.makedirs(os.path.dirname(path), exist_ok=True)
+                    with open(path, "wb") as fh:
+                        fh.write(body)
+                    seeded[want] = hashlib.sha256(body).hexdigest()
+        ad.main([])
+    except Exception as e:                              # noqa: BLE001
+        log(f"adeck: {e.__class__.__name__}: {str(e)[:200]}")
 
 
 def run_cyclones(base, root, seeded):

@@ -47,16 +47,27 @@ JOBS = {
     # The other countries' radars (UK, Israel, Australia, Taiwan, Portugal, Cuba, Bermuda, the Dominican Republic,
     # Jamaica, India), the buoys and the Saharan dust text. The alert history stays on the server.
     "feeds":       ("feeds", "feeds_pipeline.py", [], True),
+    # Canada's own storm tracks (GEPS, GDPS, RDPS), every six hours on the server.
+    "stormtracks": ("stormtracks", "storm_tracks_pipeline.py", [], False),
+    # Every named town, in 5 degree tiles for the forecast dots. Weekly: see FRESH.
+    "cities":      ("cities", "cities_pipeline.py", ["--force"], False),
+    # Where every MRRL radar is (mrrl/sites.json). The read-ahead of the Australian radars is the server's own cache,
+    # so it is not waited for here.
+    "mrrl":        ("mrrl", "mrrl.py", [], False),
 }
 ENV = {
+    "mrrl": {"GWCFC_MRRL_WARM_WAIT_S": "0"},
     "nhccones": {"NHCCONES_BUILDER": "1"},
     "sst": {"GWCFC_SST_PRUNE_PCT": "101"},
 }
 ONCE = {"climo": "ncep_1991_2020.npz"}
+# Built only when the store's copy of this file is older than so many days (the towns barely change).
+FRESH = {"cities": ("index.json", 7)}
 GROUPS = {
     "quick": [("glm", 120), ("tropx", 600), ("stormsat", 600), ("recon", 600), ("feeds", 600)],
-    "slow":  [("wafflehouse", 0), ("spaghetti", 0), ("satwinds", 0), ("wind", 0), ("ace", 0), ("nhccones", 0)],
-    "daily": [("tornadoes", 0), ("hurritrack", 0), ("climo", 0), ("sst", 0)],
+    "slow":  [("wafflehouse", 0), ("spaghetti", 0), ("satwinds", 0), ("wind", 0), ("ace", 0), ("nhccones", 0),
+              ("stormtracks", 0)],
+    "daily": [("tornadoes", 0), ("hurritrack", 0), ("climo", 0), ("mrrl", 0), ("cities", 0), ("sst", 0)],
 }
 OK_NAME = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.\-]{0,120}\.(png|json|webp|npz|csv|geojson|gif|u8\.gz|bin\.gz)$")   # gif, u8.gz: the feeds radars; bin.gz: the mrrl volumes
 OK_DIR = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_\-]{0,60}$")
@@ -86,15 +97,18 @@ def seed_top(base, tree, root, sent):
     for name in re.findall(r'href="([^"/?]+\.json)"', page)[:80]:
         if not OK_NAME.match(name):
             continue
-        try:
-            r = requests.get(f"{base}/{tree}/{name}", timeout=60, headers={"User-Agent": "gwcfc-model-builder"})
-        except Exception:                               # noqa: BLE001
-            continue
-        if r.status_code != 200 or len(r.content) > 8e6:
+        # The store's copy first: every upload lands there, and the server's own copy of the job is switched off, so
+        # its file stops changing. (The store keeps latest.json as list.json: the host refuses the other name.)
+        body = None
+        if B.STORE:
+            body = _get(f"{B.STORE}/{tree}/{'list.json' if name == 'latest.json' else name}")
+        if body is None:
+            body = _get(f"{base}/{tree}/{name}")
+        if body is None or len(body) > 8e6:
             continue
         with open(os.path.join(root, name), "wb") as fh:
-            fh.write(r.content)
-        sent[name] = hashlib.sha256(r.content).hexdigest()
+            fh.write(body)
+        sent[name] = hashlib.sha256(body).hexdigest()
         n += 1
     return n
 
@@ -144,6 +158,18 @@ def _get(url):
         return r.content if r.status_code == 200 else None
     except Exception:                                   # noqa: BLE001
         return None
+
+
+def _fresh(tree, name, days):
+    """True when the store has tree/name and it was changed less than so many days ago."""
+    import email.utils
+    import requests
+    try:
+        r = requests.head(f"{B.STORE}/{tree}/{name}", timeout=30, headers={"User-Agent": "gwcfc-model-builder"})
+        when = email.utils.parsedate_to_datetime(r.headers.get("Last-Modified", "")) if r.status_code == 200 else None
+    except Exception:                                   # noqa: BLE001
+        return False
+    return bool(when) and time.time() - when.timestamp() < days * 86400
 
 
 def seed_cones(base, root, sent):
@@ -311,6 +337,41 @@ def mrrl_static(code_dir, log=print):
     return root
 
 
+def alerts_hist(base, code_dir, state):
+    """The alert history of Canada and the world (feeds/alerts-hist/<ca|world>/<day>.json), kept here since the
+    server's feeds job was switched off (Dec 2026). A day's file only grows, so today's and yesterday's are fetched
+    from the store first (once a run, or the builder's fresh copy would replace what is already filed) and the
+    server's own program then adds what it has not seen."""
+    import datetime as dt
+    root = os.path.join(os.path.expanduser("~/wxdata"), "feeds", "alerts-hist")
+    sent = state.setdefault("feeds", {})
+    now = dt.datetime.now(dt.timezone.utc)
+    for sub in ("ca", "world"):
+        os.makedirs(os.path.join(root, sub), exist_ok=True)
+        for day in ((now - dt.timedelta(days=1)).strftime("%Y-%m-%d"), now.strftime("%Y-%m-%d")):
+            key = f"alerts-hist/{sub}/{day}.json"
+            if state.get("seeded-" + key):
+                continue
+            state["seeded-" + key] = True
+            body = (_get(f"{B.STORE}/feeds/{key}") if B.STORE else None) or _get(f"{base}/feeds/{key}")
+            try:
+                json.loads(body or b"")
+            except ValueError:
+                continue
+            with open(os.path.join(root, sub, day + ".json"), "wb") as fh:
+                fh.write(body)
+            sent[key] = hashlib.sha256(body).hexdigest()
+    env = dict(os.environ, PYTHONPATH=code_dir, PIP_NO_INDEX="1")
+    env.pop("GWCFC_NO_UPLOADS", None)
+    try:
+        r = subprocess.run([sys.executable, "-c", "import alerts_archive as A; A.archive_canada(); A.archive_world()"],
+                           cwd=code_dir, env=env, capture_output=True, text=True, timeout=600)
+        tail = ((r.stdout or "") + (r.stderr or "")).strip().splitlines()[-1:]
+        log(f"alert history: {'ok' if r.returncode == 0 else 'FAILED'} {tail[0][:140] if tail else ''}")
+    except subprocess.TimeoutExpired:
+        log("alert history: stopped, it ran out of time")
+
+
 def run_job(name, base, key_path, code_dir, state, dry):
     tree, prog, args, want_seed = JOBS[name][:4]
     also = JOBS[name][4] if len(JOBS[name]) > 4 else []
@@ -332,7 +393,12 @@ def run_job(name, base, key_path, code_dir, state, dry):
         if name == "feeds":
             n += seed_feeds(base_for_seed, root, sent)
         log(f"{name}: started from {n} of the server's files")
-    if name in ONCE and base and _get(f"{base}/{tree}/{ONCE[name]}"):
+    if name in FRESH and _fresh(tree, *FRESH[name]):
+        log(f"{name}: the store's copy is under {FRESH[name][1]} days old, nothing to build")
+        if not dry:
+            upload(base, key_path, tree, root, name, [], sent)
+        return True
+    if name in ONCE and (B.STORE or base) and _get(f"{B.STORE or base}/{tree}/{ONCE[name]}"):
         log(f"{name}: the server has it, nothing to build")
         if not dry:
             upload(base, key_path, tree, root, name, [], sent)
@@ -347,6 +413,8 @@ def run_job(name, base, key_path, code_dir, state, dry):
         ran = r.returncode == 0
     except subprocess.TimeoutExpired:
         ran, note = False, "stopped: it ran out of time"
+    if name == "feeds":
+        alerts_hist(base, code_dir, state)
     files = changed(root, sent)
     log(f"{name}: {'ran' if ran else 'FAILED'} in {time.time() - t0:.0f}s, {len(files)} new or changed files. {note}")
     if dry:
