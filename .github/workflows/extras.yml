@@ -18,7 +18,7 @@ jobs:
     timeout-minutes: 350
     concurrency:
       group: extras-quick
-      cancel-in-progress: false
+      cancel-in-progress: true
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
