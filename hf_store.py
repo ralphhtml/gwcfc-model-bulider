@@ -152,7 +152,14 @@ def run_folders(api, model, region, rev=None, repo=None):
         return []
 
 
+# Hugging Face answers that mean "busy or slow, try again": another builder committed first (409, 412), too many
+# requests (429), or its servers or gateway failing or timing out (500, 502, 503, 504, 408). 504 was missing: a
+# Gateway Time-out on the commit ended two builds today with the run drawn and not sent (Dec 10, 2026).
+RETRY_CODES = (408, 409, 412, 429, 500, 502, 503, 504)
+
+
 def _commit(api, repo, ops, msg, tries=12):
+    import requests
     from huggingface_hub.utils import HfHubHTTPError
     for attempt in range(tries):
         try:
@@ -161,10 +168,19 @@ def _commit(api, repo, ops, msg, tries=12):
             return True
         except HfHubHTTPError as e:
             code = getattr(getattr(e, "response", None), "status_code", 0)
-            if code in (409, 412, 429, 500, 502, 503):
+            if code in RETRY_CODES:
                 time.sleep(min(60, 3 * 2 ** attempt))
                 continue
+            # An old run to remove was already gone (another builder removed it first): the run goes in without
+            # the removals, which the next upload of this model makes.
+            if code == 404 and any(type(o).__name__ == "CommitOperationDelete" for o in ops):
+                ops = [o for o in ops if type(o).__name__ != "CommitOperationDelete"]
+                time.sleep(3)
+                continue
             raise
+        except (requests.ConnectionError, requests.Timeout):
+            time.sleep(min(60, 3 * 2 ** attempt))
+            continue
         except ValueError:
             time.sleep(3)
             continue
@@ -213,11 +229,16 @@ def send_run(run_dir, model, region, run, log=print):
             return len(names)
         except HfHubHTTPError as e:
             code = getattr(getattr(e, "response", None), "status_code", 0)
-            if code in (409, 412, 429, 500, 502, 503):  # another builder committed first, or busy: read and try again
+            if code in RETRY_CODES or code == 404:     # busy, or a folder already gone: read again and retry
                 time.sleep(min(60, 3 * 2 ** attempt))
                 continue
             raise
         except ValueError:                              # an old run folder already gone: list read again
             time.sleep(3)
             continue
+        except Exception as e:                          # noqa: BLE001  (a dropped connection)
+            if e.__class__.__name__ in ("ConnectionError", "Timeout", "ReadTimeout", "ConnectTimeout"):
+                time.sleep(min(60, 3 * 2 ** attempt))
+                continue
+            raise
     raise RuntimeError(f"Hugging Face list update for {model}/{region} {run} did not go through")
