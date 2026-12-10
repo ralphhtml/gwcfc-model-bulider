@@ -101,7 +101,12 @@ jobs:
       - name: Run the bot (5 h 50 min)
         working-directory: services/bot
         env:
-          DISCORD_TOKEN: ${{ secrets.DISCORD_TOKEN }}
+          DISCORD_TOKEN: ${{ secrets.DISCORD_TOKEN || vars.DISCORD_TOKEN }}
+          # Only yes/no, never a value: which tab each setting was found in, so a missing one is named.
+          HAS_TOKEN_SECRET: ${{ secrets.DISCORD_TOKEN != '' }}
+          HAS_TOKEN_VAR: ${{ vars.DISCORD_TOKEN != '' }}
+          HAS_CLIENT_SECRET: ${{ secrets.DISCORD_CLIENT_ID != '' }}
+          HAS_CLIENT_VAR: ${{ vars.DISCORD_CLIENT_ID != '' }}
           DISCORD_CLIENT_ID: ${{ secrets.DISCORD_CLIENT_ID || vars.DISCORD_CLIENT_ID }}
           DISCORD_GUILD_ID: ${{ secrets.DISCORD_GUILD_ID || vars.DISCORD_GUILD_ID }}
           DISCORD_OWNER_ID: ${{ secrets.DISCORD_OWNER_ID || vars.DISCORD_OWNER_ID }}
@@ -118,7 +123,8 @@ jobs:
           CHROME_PATH: /usr/bin/google-chrome
         run: |
           if [ -z "${DISCORD_TOKEN:-}" ] || [ -z "${DISCORD_CLIENT_ID:-}" ]; then
-            echo "::error title=Discord bot not configured::Add DISCORD_TOKEN and DISCORD_CLIENT_ID under Settings, Secrets and variables, Actions."
+            echo "::error title=Discord bot not configured::This run sees DISCORD_TOKEN as a secret: $HAS_TOKEN_SECRET, as a variable: $HAS_TOKEN_VAR. DISCORD_CLIENT_ID as a secret: $HAS_CLIENT_SECRET, as a variable: $HAS_CLIENT_VAR. Repository: $GITHUB_REPOSITORY."
+            echo "::error title=Where to put them::In $GITHUB_REPOSITORY: Settings, Secrets and variables, Actions, the Repository secrets list (not Environment secrets, and not the Codespaces or Dependabot pages). Names in capitals, exactly as written, with no spaces."
             exit 1
           fi
           # Empty settings are left unset, so the bot's own defaults apply (an empty ASTURIO_WORKER would override its default).
