@@ -276,6 +276,7 @@ def upload(base, key_path, tree, root, job, files, sent, keep_hours=None):
 
 
 REAL_KEEP = 12
+REAL_DEADLINE = [0.0]
 ORD_KEEP = 6
 PIC_KEEP_H = 3
 _MRRL_PREV = {}
@@ -300,7 +301,7 @@ def _mrrl_carry(site, d, rows):
     return out
 
 
-def mrrl_static(code_dir, log=print):
+def mrrl_static(code_dir, log=print, pictures_done=None):
     """The radars published only as pictures (the UK composite, Taiwan, Israel, India, Portugal, Cuba, Bermuda, the
     Dominican Republic, Jamaica), as plain files the site's store can hand out: for each radar, mrrl/<site>/list.json
     (its volumes, oldest first, as the parsing server's /mrrl/list gave them) and each volume as <name>.bin.gz (the
@@ -369,6 +370,9 @@ def mrrl_static(code_dir, log=print):
             p = os.path.join(d, f)
             if os.path.exists(p):
                 continue
+            if site in real and time.time() > REAL_DEADLINE[0]:
+                keep.discard(f)                     # out of time this round: made next round
+                continue
             try:
                 body = X.fetch_volume(site, name, None)
             except Exception as e:                  # noqa: BLE001
@@ -398,6 +402,15 @@ def mrrl_static(code_dir, log=print):
     for g in groups[:-1]:
         for site in sorted(g):
             one(site)
+    # The picture radars go to the store now, before the real ones are made: the 145 ORD radars' first round held the
+    # UK, Taiwan and the rest back for most of an hour (Dec 10, 2026).
+    if pictures_done:
+        try:
+            pictures_done(root)
+        except Exception as e:                          # noqa: BLE001
+            log(f"mrrl: pictures upload: {e.__class__.__name__}")
+    # The real radars get six minutes a round; the volumes made are kept on disk, so the next round goes on from there.
+    REAL_DEADLINE[0] = time.time() + 360
     # The real radars eight at a time: each volume is a dozen or more files from its service, and the 145 ORD radars
     # one by one took longer than the job's round.
     from concurrent.futures import ThreadPoolExecutor
@@ -513,8 +526,14 @@ def run_job(name, base, key_path, code_dir, state, dry):
     # The picture radars as plain files for the store (see mrrl_static), right after the feeds that make them.
     if name == "feeds":
         try:
-            mroot = mrrl_static(code_dir, log)
             msent = state.setdefault("mrrl", {})
+
+            def _send(r):
+                pf = changed(r, msent)
+                if pf:
+                    upload(base, key_path, "mrrl", r, name, pf, msent, keep_hours=6)
+                    log(f"feeds: and {len(pf)} picture radar files of mrrl")
+            mroot = mrrl_static(code_dir, log, _send)
             mfiles = changed(mroot, msent)
             if mfiles:
                 upload(base, key_path, "mrrl", mroot, name, mfiles, msent, keep_hours=6)
