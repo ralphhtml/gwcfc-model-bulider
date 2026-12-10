@@ -238,6 +238,7 @@ def moving(out, dry):
     none when the tropics are quiet) and the RRFS fire weather nest (where the fires are). Their areas are asked of
     the drawing code, then each is built by build.py exactly as a scheduled model is."""
     import gfs_pipeline as G
+    jobs = []
     for name in ("hafs", "hafsb", "rrfsfire"):
         m = G.MODELS.get(name)
         if not m:
@@ -250,13 +251,23 @@ def moving(out, dry):
         if not regs:
             log(f"{name}: nothing to build today (no active storm or fire domain)")
             continue
-        for region in regs:
-            try:
-                B.main(["--model", name, "--region", region] + (["--dry"] if dry else []))
-            except SystemExit:
-                pass
-            except Exception as e:             # noqa: BLE001
-                log(f"{name}/{region}: {e.__class__.__name__}: {e}")
+        jobs += [(name, region) for region in regs]
+    if not jobs:
+        return
+    # Each area is its own build.py process, up to one per core at once. One after another, a busy storm season
+    # ran past the job's time limit and the newest run was cut off before it was sent.
+    import subprocess
+    here = os.path.dirname(os.path.abspath(__file__))
+
+    def one(job):
+        name, region = job
+        cmd = [sys.executable, os.path.join(here, "build.py"), "--model", name, "--region", region]
+        r = subprocess.run(cmd + (["--dry"] if dry else []), cwd=here)
+        if r.returncode not in (0, None):
+            log(f"{name}/{region}: build ended with code {r.returncode}")
+
+    with ThreadPoolExecutor(max_workers=max(1, min(4, os.cpu_count() or 2))) as ex:
+        list(ex.map(one, jobs))
 
 
 GROUPS = {"seasonal": seasonal, "mpas": mpas, "gwcfm": gwcfm, "moving": moving}
