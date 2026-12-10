@@ -205,6 +205,7 @@ def main(argv=None):
     cap = int(sched.get("max_at_once") or 5)
     per_day = {e["t"]: (24 if e["cycles"] == "hourly" else len(e["cycles"])) for e in sched["models"]}
     last = {}                                           # model region or workflow -> when it was last started
+    started_run = {}                                    # model region -> the run it was last started for
     end = time.time() + a.loop * 60
     while True:
         t0 = time.time()
@@ -212,6 +213,8 @@ def main(argv=None):
         try:
             sched = load(repo)
             cap = int(sched.get("max_at_once") or 5)
+            per_day = {e["t"]: (24 if e["cycles"] == "hourly" else len(e["cycles"])) for e in sched["models"]}
+            ready_min = {e["t"]: int(e.get("ready_min") or 0) for e in sched["models"]}
             for job in sched.get("jobs") or []:
                 if t0 - last.get(job["workflow"], 0) >= job["every_min"] * 60 - 30:
                     if start(repo, token, job["workflow"]):
@@ -237,7 +240,20 @@ def main(argv=None):
             # Among those that have waited the same (every one, when a clock has just started), the models that come
             # round most often go first: a new HRRR every hour is worth more than a sixth ensemble member, and in
             # name order the hourly models waited behind a hundred others.
-            want.sort(key=lambda d: (last.get(d["t"], 0), -per_day.get(d["t"], 0)))
+            #
+            # Dec 10, 2026: that let a whole GFS and GEFS cycle (sixty regions, none started yet by a clock that had
+            # just taken over) go ahead of HRRR and RAP for over two hours, and the hourly models fell three runs
+            # behind. Now a run that has not been started yet goes before a retry, and among those the one latest
+            # for its own cycle goes first: an hour late is a whole HRRR cycle but a sixth of a GEFS one.
+            def lateness(d):
+                try:
+                    ran = datetime.strptime(d["run"], "%Y%m%d_%H").replace(tzinfo=timezone.utc)
+                except ValueError:
+                    return 0.0
+                ready = ran + timedelta(minutes=ready_min.get(d["t"], 0))
+                late_min = max(0.0, (now - ready).total_seconds() / 60)
+                return late_min / (1440 / max(1, per_day.get(d["t"], 1)))
+            want.sort(key=lambda d: (started_run.get(d["t"]) == d["run"], -lateness(d), last.get(d["t"], 0)))
             for d in want:
                 if d["t"] in busy or t0 - last.get(d["t"], 0) < REDO_MIN * 60:
                     continue
@@ -247,6 +263,7 @@ def main(argv=None):
             if go and start(repo, token, "build.yml", {"targets": json.dumps(go)}):
                 for d in go:
                     last[d["t"]] = t0
+                    started_run[d["t"]] = d["run"]
             log(f"due {len(want)}, building {len(busy)}, started {len(go)}: "
                 + (", ".join(f"{d['t']} {d['run']}" for d in go) or "-"))
         except Exception as e:                          # noqa: BLE001
