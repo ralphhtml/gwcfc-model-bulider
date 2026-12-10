@@ -276,6 +276,7 @@ def upload(base, key_path, tree, root, job, files, sent, keep_hours=None):
 
 
 REAL_KEEP = 12
+ORD_KEEP = 6
 PIC_KEEP_H = 3
 _MRRL_PREV = {}
 
@@ -320,62 +321,76 @@ def mrrl_static(code_dir, log=print):
     # radars in EUMETNET's Open Radar Data, and Lombardy (ARPA). Without the server nothing made them, and the page
     # asked MRRL's relay for radars MRRL has never had ("the MRRL feed could not be reached"). Each keeps its newest
     # REAL_KEEP volumes (an hour at five minutes), 70 KB to 1 MB each.
-    real = set(getattr(X, "COL", {})) | {k for k in getattr(X, "ORD_SITES", {}) if k.startswith("HU")} | set(getattr(X, "ARL_SITES", {}))
+    # Every ORD radar, not only Hungary's (Dec 10, 2026): any radar whose ORD source was picked went to MRRL's relay,
+    # which has never carried ORD ("the MRRL feed could not be reached", Vilnius's LTVI). Outside Hungary, Colombia and
+    # Lombardy (their only source) an ORD radar keeps its newest ORD_KEEP volumes, half an hour, to spare the store.
+    real = set(getattr(X, "COL", {})) | set(getattr(X, "ORD_SITES", {})) | set(getattr(X, "ARL_SITES", {}))
+    only = set(getattr(X, "COL", {})) | {k for k in getattr(X, "ORD_SITES", {}) if k.startswith("HU")} | set(getattr(X, "ARL_SITES", {}))
     groups.append({k: None for k in sorted(real)})
-    made = sites = 0
-    for g in groups:
-        for site in sorted(g):
-            if site in getattr(X, "L2DIR", {}):
-                continue                                # a real Level 2 feed: the page reads it itself
+    cnt = {'made': 0, 'sites': 0}
+
+    def one(site):
+        if site in getattr(X, "L2DIR", {}):
+            return                                  # a real Level 2 feed: the page reads it itself
+        try:
+            lst = X.listing(site, None)
+        except Exception as e:                      # noqa: BLE001
+            log(f"mrrl: {site}: no list ({e.__class__.__name__})")
+            return
+        if site in real:
+            lst = lst[-(REAL_KEEP if site in only else ORD_KEEP):]
+        d = os.path.join(root, site)
+        os.makedirs(d, exist_ok=True)
+        # An empty answer is a feed that is down or has refused us for now (REDEMET runs out of its day's requests
+        # on the shared key): the radar's last good list and volumes are kept, not wiped, so the page still has its
+        # newest frames instead of an empty radar until the feed answers again.
+        if not lst and os.path.exists(os.path.join(d, "list.json")):
+            log(f"mrrl: {site}: no frames this time, the last ones kept")
+            cnt['sites'] += 1
+            return
+        keep = set()
+        for v in lst:
+            name = str(v.get("name") or "")
+            if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_\-]{0,80}", name):
+                continue
+            f = name + ".bin.gz"
+            keep.add(f)
+            p = os.path.join(d, f)
+            if os.path.exists(p):
+                continue
             try:
-                lst = X.listing(site, None)
-            except Exception as e:                      # noqa: BLE001
-                log(f"mrrl: {site}: no list ({e.__class__.__name__})")
+                body = X.fetch_volume(site, name, None)
+            except Exception as e:                  # noqa: BLE001
+                log(f"mrrl: {site} {name}: {e.__class__.__name__}")
+                keep.discard(f)
                 continue
-            if site in real:
-                lst = lst[-REAL_KEEP:]
-            d = os.path.join(root, site)
-            os.makedirs(d, exist_ok=True)
-            # An empty answer is a feed that is down or has refused us for now (REDEMET runs out of its day's requests
-            # on the shared key): the radar's last good list and volumes are kept, not wiped, so the page still has its
-            # newest frames instead of an empty radar until the feed answers again.
-            if not lst and os.path.exists(os.path.join(d, "list.json")):
-                log(f"mrrl: {site}: no frames this time, the last ones kept")
-                sites += 1
-                continue
-            keep = set()
-            for v in lst:
-                name = str(v.get("name") or "")
-                if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_\-]{0,80}", name):
-                    continue
-                f = name + ".bin.gz"
-                keep.add(f)
-                p = os.path.join(d, f)
-                if os.path.exists(p):
-                    continue
-                try:
-                    body = X.fetch_volume(site, name, None)
-                except Exception as e:                  # noqa: BLE001
-                    log(f"mrrl: {site} {name}: {e.__class__.__name__}")
-                    keep.discard(f)
-                    continue
-                with open(p + ".tmp", "wb") as fh:
-                    fh.write(gzip.compress(body, 6))
-                os.replace(p + ".tmp", p)
-                made += 1
-            for f in os.listdir(d):
-                if f.endswith(".bin.gz") and f not in keep:
-                    os.unlink(os.path.join(d, f))
-            rows = [{"name": v["name"], "size": 0, "t": v.get("t")} for v in lst if (str(v.get("name")) + ".bin.gz") in keep]
-            # A picture feed hands out only its newest picture or two (Taiwan, India, Brazil, Cayman), so a list made
-            # from this run's frames alone was a loop of one. The frames already on the store from earlier runs (the
-            # last PIC_KEEP_H hours; the store keeps them 6) stay in the list, so the loop grows a picture at a time.
-            if site not in real:
-                rows = _mrrl_carry(site, d, rows)
-            with open(os.path.join(d, "list.json.tmp"), "w") as fh:
-                json.dump({"volumes": rows, "made": int(time.time())}, fh, separators=(",", ":"))
-            os.replace(os.path.join(d, "list.json.tmp"), os.path.join(d, "list.json"))
-            sites += 1
+            with open(p + ".tmp", "wb") as fh:
+                fh.write(gzip.compress(body, 6))
+            os.replace(p + ".tmp", p)
+            cnt['made'] += 1
+        for f in os.listdir(d):
+            if f.endswith(".bin.gz") and f not in keep:
+                os.unlink(os.path.join(d, f))
+        rows = [{"name": v["name"], "size": 0, "t": v.get("t")} for v in lst if (str(v.get("name")) + ".bin.gz") in keep]
+        # A picture feed hands out only its newest picture or two (Taiwan, India, Brazil, Cayman), so a list made
+        # from this run's frames alone was a loop of one. The frames already on the store from earlier runs (the
+        # last PIC_KEEP_H hours; the store keeps them 6) stay in the list, so the loop grows a picture at a time.
+        if site not in real:
+            rows = _mrrl_carry(site, d, rows)
+        with open(os.path.join(d, "list.json.tmp"), "w") as fh:
+            json.dump({"volumes": rows, "made": int(time.time())}, fh, separators=(",", ":"))
+        os.replace(os.path.join(d, "list.json.tmp"), os.path.join(d, "list.json"))
+        cnt['sites'] += 1
+
+    for g in groups[:-1]:
+        for site in sorted(g):
+            one(site)
+    # The real radars eight at a time: each volume is a dozen or more files from its service, and the 145 ORD radars
+    # one by one took longer than the job's round.
+    from concurrent.futures import ThreadPoolExecutor
+    with ThreadPoolExecutor(max_workers=8) as ex:
+        list(ex.map(one, sorted(groups[-1])))
+    made, sites = cnt['made'], cnt['sites']
     log(f"mrrl: {sites} picture and real radars listed ({len(real)} real), {made} new volumes")
     return root
 
