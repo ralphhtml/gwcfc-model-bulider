@@ -85,8 +85,8 @@ jobs:
       # from poll.mjs and still shows up red.
       - name: Relay new Discord messages to the radar
         env:
-          DISCORD_TOKEN: ${{ secrets.DISCORD_TOKEN }}
-          CHAT_CHANNEL_ID: ${{ secrets.CHAT_CHANNEL_ID }}
+          DISCORD_TOKEN: ${{ secrets.DISCORD_TOKEN || vars.DISCORD_TOKEN }}
+          CHAT_CHANNEL_ID: ${{ secrets.CHAT_CHANNEL_ID || vars.CHAT_CHANNEL_ID }}
         run: |
           if [ -z "${DISCORD_TOKEN:-}" ] || [ -z "${CHAT_CHANNEL_ID:-}" ]; then
             echo "::notice title=Discord bridge not configured::Set DISCORD_TOKEN and CHAT_CHANNEL_ID under Settings, Secrets and variables, Actions. Until then the Discord to radar direction stays off. Radar to Discord is unaffected: it posts straight to the webhook."
