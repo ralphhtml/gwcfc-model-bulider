@@ -275,6 +275,30 @@ def upload(base, key_path, tree, root, job, files, sent, keep_hours=None):
         sent[rel] = h
 
 
+REAL_KEEP = 12
+PIC_KEEP_H = 3
+_MRRL_PREV = {}
+
+
+def _mrrl_carry(site, d, rows):
+    """rows (this run's volumes) with the earlier ones still on the store (see mrrl_static)."""
+    prev = _MRRL_PREV.get(site)
+    if prev is None:
+        prev = []
+        try:
+            body = _get(f"{B.STORE}/mrrl/{site}/list.json")
+            if body:
+                prev = [v for v in (json.loads(body).get("volumes") or []) if isinstance(v, dict) and v.get("name")]
+        except Exception:                               # noqa: BLE001
+            prev = []
+    cut = (time.time() - PIC_KEEP_H * 3600) * 1000
+    seen = {r["name"] for r in rows}
+    out = [v for v in prev if v["name"] not in seen and (v.get("t") or 0) >= cut] + rows
+    out.sort(key=lambda v: v.get("t") or 0)
+    _MRRL_PREV[site] = out
+    return out
+
+
 def mrrl_static(code_dir, log=print):
     """The radars published only as pictures (the UK composite, Taiwan, Israel, India, Portugal, Cuba, Bermuda, the
     Dominican Republic, Jamaica), as plain files the site's store can hand out: for each radar, mrrl/<site>/list.json
@@ -291,6 +315,13 @@ def mrrl_static(code_dir, log=print):
     # IN holds India and the other picture feeds read the same way (Brazil's REDEMET, Belize, Barbados, Cayman); RS is
     # Serbia's composite, which was left out of this list and so never had files.
     groups = [getattr(X, g, {}) for g in ("UK", "TW", "IL", "IN", "PT", "CUBA", "BDA", "DR", "JM", "RS")]
+    # Real radars too (Dec 10, 2026): the ones the parsing server fetched from their own services, which MRRL's feed
+    # does not carry and whose services a browser cannot read (no CORS): Colombia (IDEAM, about a day late), Hungary's
+    # radars in EUMETNET's Open Radar Data, and Lombardy (ARPA). Without the server nothing made them, and the page
+    # asked MRRL's relay for radars MRRL has never had ("the MRRL feed could not be reached"). Each keeps its newest
+    # REAL_KEEP volumes (an hour at five minutes), 70 KB to 1 MB each.
+    real = set(getattr(X, "COL", {})) | {k for k in getattr(X, "ORD_SITES", {}) if k.startswith("HU")} | set(getattr(X, "ARL_SITES", {}))
+    groups.append({k: None for k in sorted(real)})
     made = sites = 0
     for g in groups:
         for site in sorted(g):
@@ -301,6 +332,8 @@ def mrrl_static(code_dir, log=print):
             except Exception as e:                      # noqa: BLE001
                 log(f"mrrl: {site}: no list ({e.__class__.__name__})")
                 continue
+            if site in real:
+                lst = lst[-REAL_KEEP:]
             d = os.path.join(root, site)
             os.makedirs(d, exist_ok=True)
             # An empty answer is a feed that is down or has refused us for now (REDEMET runs out of its day's requests
@@ -334,11 +367,16 @@ def mrrl_static(code_dir, log=print):
                 if f.endswith(".bin.gz") and f not in keep:
                     os.unlink(os.path.join(d, f))
             rows = [{"name": v["name"], "size": 0, "t": v.get("t")} for v in lst if (str(v.get("name")) + ".bin.gz") in keep]
+            # A picture feed hands out only its newest picture or two (Taiwan, India, Brazil, Cayman), so a list made
+            # from this run's frames alone was a loop of one. The frames already on the store from earlier runs (the
+            # last PIC_KEEP_H hours; the store keeps them 6) stay in the list, so the loop grows a picture at a time.
+            if site not in real:
+                rows = _mrrl_carry(site, d, rows)
             with open(os.path.join(d, "list.json.tmp"), "w") as fh:
                 json.dump({"volumes": rows, "made": int(time.time())}, fh, separators=(",", ":"))
             os.replace(os.path.join(d, "list.json.tmp"), os.path.join(d, "list.json"))
             sites += 1
-    log(f"mrrl: {sites} picture radars listed, {made} new volumes")
+    log(f"mrrl: {sites} picture and real radars listed ({len(real)} real), {made} new volumes")
     return root
 
 
