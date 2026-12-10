@@ -44,12 +44,41 @@ def age_min(dt):
 def get(url, **kw):
     kw.setdefault("timeout", 30)
     kw.setdefault("headers", UA)
-    return requests.get(url, **kw)
+    r = requests.get(url, **kw)
+    # The site's host screens traffic from GitHub's machines with a bot check, which answers 202 and a challenge
+    # page instead of the page (Dec 10, 2026: the System Status card went red for the app, the Event Database and
+    # every relay while every one of them answered people with 200). Asked again the way a browser asks.
+    if r.status_code == 202 and url.startswith(SITE):
+        kw["headers"] = BROWSER
+        try:
+            r = requests.get(url, **kw)
+        except requests.RequestException:
+            pass
+    return r
+
+
+# The way a browser asks for a page, for the host's bot check (see get).
+BROWSER = {"User-Agent": "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0 Safari/537.36",
+           "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8", "Accept-Language": "en-US,en;q=0.9"}
+
+
+def screened(r):
+    """The host's bot check answered instead of the site (202, or its challenge page)."""
+    if r is None:
+        return False
+    if r.status_code == 202:
+        return True
+    try:
+        return r.status_code == 200 and "sgcaptcha" in (r.text[:4000] if "html" in (r.headers.get("Content-Type") or "") else "")
+    except Exception:                                   # noqa: BLE001
+        return False
 
 
 def last_modified(url):
     try:
         r = requests.head(url, headers=UA, timeout=30, allow_redirects=True)
+        if r.status_code == 202:
+            r = requests.head(url, headers=BROWSER, timeout=30, allow_redirects=True)
         if r.status_code != 200:
             return None, r.status_code
         lm = r.headers.get("Last-Modified")
@@ -130,18 +159,23 @@ def check_builds():
 def check_site():
     pages = [("/", "the app"), ("/assets/events/index.json", "Event Database"), ("/opera.php?list=DBZH", "OPERA relay"),
              ("/cira.php?season=2024", "microwave archive relay"), ("/sitemodels/built.json", "site models stamp")]
-    bad, slow = [], []
+    bad, slow, screen = [], [], []
     for path, what in pages:
         t0 = time.time()
         try:
             r = get(SITE + path, timeout=45)
             ms = (time.time() - t0) * 1000
-            if r.status_code != 200:
+            if screened(r):
+                screen.append(what)
+            elif r.status_code != 200:
                 bad.append(f"{what} answered {r.status_code}")
             elif ms > 8000:
                 slow.append(f"{what} took {ms / 1000:.1f} s")
         except requests.RequestException as e:
             bad.append(f"{what} did not answer ({e.__class__.__name__})")
+    if screen:
+        slow.append(("the host's bot check stopped this check from GitHub's machines for " + ", ".join(screen)
+                     + " (not a fault in the site; people get the pages)"))
     level = "bad" if bad else "warn" if slow else "ok"
     add("site", "Site pages and relays", level, "; ".join(bad + slow) or f"all {len(pages)} answered")
 
@@ -152,6 +186,10 @@ def check_site_data():
     lines, worst = [], "ok"
     for path, what, max_min in files:
         lm, code = last_modified(SITE + path)
+        if code == 202:
+            lines.append(f"{what}: the host's bot check stopped this check (not a fault in the site)")
+            worst = max(worst, "warn", key=["ok", "warn", "bad"].index)
+            continue
         if code != 200:
             lines.append(f"{what}: answered {code or 'nothing'}")
             worst = "bad"
