@@ -328,6 +328,13 @@ def mrrl_static(code_dir, log=print):
     only = set(getattr(X, "COL", {})) | {k for k in getattr(X, "ORD_SITES", {}) if k.startswith("HU")} | set(getattr(X, "ARL_SITES", {}))
     groups.append({k: None for k in sorted(real)})
     cnt = {'made': 0, 'sites': 0}
+    # What became of each real radar this round, written beside the radars as mrrl/status.json: this job's log is
+    # sealed, and on Dec 10, 2026 Hungary's, Colombia's and Lombardy's radars never reached the store, with nothing to
+    # say why. Kinds of failure and short reasons only, no addresses.
+    status = {}
+
+    def _why(e):
+        return f"{e.__class__.__name__}: {re.sub(r'https?://[^ ]+', '[address]', str(e))[:140]}"
 
     def one(site):
         if site in getattr(X, "L2DIR", {}):
@@ -336,7 +343,11 @@ def mrrl_static(code_dir, log=print):
             lst = X.listing(site, None)
         except Exception as e:                      # noqa: BLE001
             log(f"mrrl: {site}: no list ({e.__class__.__name__})")
+            if site in real:
+                status[site] = {"list": _why(e)}
             return
+        if site in real:
+            status[site] = {"list": len(lst)}
         if site in real:
             lst = lst[-(REAL_KEEP if site in only else ORD_KEEP):]
         d = os.path.join(root, site)
@@ -362,6 +373,8 @@ def mrrl_static(code_dir, log=print):
                 body = X.fetch_volume(site, name, None)
             except Exception as e:                  # noqa: BLE001
                 log(f"mrrl: {site} {name}: {e.__class__.__name__}")
+                if site in real:
+                    status[site]["volume"] = _why(e)
                 keep.discard(f)
                 continue
             with open(p + ".tmp", "wb") as fh:
@@ -388,8 +401,19 @@ def mrrl_static(code_dir, log=print):
     # The real radars eight at a time: each volume is a dozen or more files from its service, and the 145 ORD radars
     # one by one took longer than the job's round.
     from concurrent.futures import ThreadPoolExecutor
+    def one_safe(site):
+        try:
+            one(site)
+        except Exception as e:                          # noqa: BLE001
+            status.setdefault(site, {})["failed"] = _why(e)
     with ThreadPoolExecutor(max_workers=8) as ex:
-        list(ex.map(one, sorted(groups[-1])))
+        list(ex.map(one_safe, sorted(groups[-1])))
+    try:
+        with open(os.path.join(root, "status.json.tmp"), "w") as fh:
+            json.dump({"at": int(time.time()), "real": status}, fh, separators=(",", ":"), sort_keys=True)
+        os.replace(os.path.join(root, "status.json.tmp"), os.path.join(root, "status.json"))
+    except OSError:
+        pass
     made, sites = cnt['made'], cnt['sites']
     log(f"mrrl: {sites} picture and real radars listed ({len(real)} real), {made} new volumes")
     return root
