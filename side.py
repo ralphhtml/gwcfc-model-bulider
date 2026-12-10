@@ -259,14 +259,25 @@ def moving(out, dry):
     import subprocess
     here = os.path.dirname(os.path.abspath(__file__))
 
+    # Two at a time, each with fewer drawing threads (Dec 10, 2026). Four at once, each a whole process with its own
+    # drawing threads, ran GitHub's 16 GB machine out of memory a few minutes in, every run ("the runner has received a
+    # shutdown signal" while two storms' parent and storm boxes were drawn together), and nothing was sent.
+    try:
+        mem_gb = os.sysconf("SC_PAGE_SIZE") * os.sysconf("SC_PHYS_PAGES") / 1e9
+    except (ValueError, OSError, AttributeError):
+        mem_gb = 16
+    at_once = 2 if mem_gb >= 14 else 1
+    env = dict(os.environ, GWCFC_RENDER_THREADS="2", GWCFC_DERIVE_THREADS="2")
+
     def one(job):
         name, region = job
         cmd = [sys.executable, os.path.join(here, "build.py"), "--model", name, "--region", region]
-        r = subprocess.run(cmd + (["--dry"] if dry else []), cwd=here)
+        r = subprocess.run(cmd + (["--dry"] if dry else []), cwd=here, env=env)
         if r.returncode not in (0, None):
             log(f"{name}/{region}: build ended with code {r.returncode}")
 
-    with ThreadPoolExecutor(max_workers=max(1, min(4, os.cpu_count() or 2))) as ex:
+    log(f"moving: {len(jobs)} areas, {at_once} at a time ({mem_gb:.0f} GB)")
+    with ThreadPoolExecutor(max_workers=at_once) as ex:
         list(ex.map(one, jobs))
 
 
