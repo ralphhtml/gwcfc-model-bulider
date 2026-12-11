@@ -190,7 +190,10 @@ def _seed_from_hf(models_regions):
     with ThreadPoolExecutor(max_workers=16) as ex:
         n = sum(ex.map(get, jobs))
     # The manifests name the pictures .webp (hf_store turned them); the server's code reads .png names.
-    for m, r, run in want:
+    # Four to an entry (the repo too): unpacked as three, this loop stopped on the first one with "too many values to
+    # unpack", so no manifest was turned back to .png names, GWCFM could not load a single input, and nothing was built
+    # from Dec 8, 2026 on (every cell "base_load_failed").
+    for m, r, run, _repo in want:
         mp = os.path.join(G.OUT_DIR, m, r, run, "manifest.json")
         if not os.path.exists(mp):
             continue
